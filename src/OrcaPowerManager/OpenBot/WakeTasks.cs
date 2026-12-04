@@ -8,8 +8,8 @@ namespace OrcaPowerManager.OpenBot;
 
 internal static class WakeTasks
 {
-    internal const string Startup = "OrcaPowerManagerStartup";
-    internal const string Wake = "OrcaPowerManagerWake";
+    internal const string Startup = "OpenBotPowerManagerStartup";
+    internal const string Wake = "OpenBotPowerManagerWake";
     internal const string Marker = "OpenBot power manager v1";
     private const int Update = 4;
     private const int InteractiveToken = 3;
@@ -43,7 +43,8 @@ internal static class WakeTasks
         XNamespace ns = document.Root!.Name.Namespace;
         var triggers = document.Root.Element(ns + "Triggers")
             ?? throw new InvalidOperationException("Gatilhos ausentes.");
-        if (!triggers.Elements(ns + "TimeTrigger").Any(t => (string?)t.Attribute("id") == "OpenBotRecovery"))
+        if (!triggers.Elements(ns + "TimeTrigger")
+                .Any(t => (string?)t.Attribute("id") == "OpenBotRecovery"))
             throw new InvalidOperationException("Gatilho de recuperacao ausente.");
 
         var planned = triggers.Elements(ns + "TimeTrigger")

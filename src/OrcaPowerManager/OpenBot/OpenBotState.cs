@@ -16,9 +16,9 @@ internal sealed class OpenBotReader(string path)
         ("turnos", "SELECT status, completed_at IS NULL FROM projection_turns GROUP BY 1, 2",
             ["running"], ["completed", "failed", "interrupted"]),
         ("tarefas de canal", "SELECT json_extract(task_json, '$.state') FROM projection_channel_tasks GROUP BY 1",
-            ["queued", "running", "waiting"], ["completed", "cancelled"]),
+            ["queued", "running", "waiting"], ["completed", "cancelled", "paused", "failed", "done", "stopped"]),
         ("workflows", "SELECT status FROM workflow_runs GROUP BY status",
-            ["running", "approval", "stopping"], ["succeeded", "failed", "cancelled", "stopped"]),
+            ["running", "approval", "stopping"], ["succeeded", "done", "failed", "cancelled", "stopped", "paused"]),
         ("resultados de rotina", "SELECT status FROM routine_result_deliveries GROUP BY status",
             ["pending", "sending"], ["sent", "failed", "uncertain", "quiet"]),
         // A paused queue is a setting. Its pending items, if any, are counted in deliveries.

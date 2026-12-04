@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using OrcaPowerManager.Interop;
 using OrcaPowerManager.OpenBot;
+using OrcaPowerManager.Services;
 
 namespace OrcaPowerManager;
 
@@ -18,17 +19,20 @@ public static class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         string mode = args.Length == 0 ? "--dry-run" : args[0];
         string database = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenBot", "openbot.db");
-        int lead = 5;
-        if (mode is not ("--dry-run" or "--monitor" or "--wake"))
+        int lead = mode == "--plan" ? 3 : 5;
+        if (mode is not ("--dry-run" or "--monitor" or "--wake" or "--plan" or "--wake-check"))
             return Usage();
         for (int i = 1; i < args.Length; i += 2)
         {
-            if (i + 1 >= args.Length || mode == "--wake")
+            if (i + 1 >= args.Length || mode == "--wake" || mode == "--wake-check")
                 return Usage();
             switch (args[i])
             {
                 case "--lead-minutes" when int.TryParse(args[i + 1], out int minutes) && minutes is >= 1 and <= 60:
-                    lead = minutes;
+                    if (mode is "--dry-run" or "--monitor" or "--plan")
+                        lead = minutes;
+                    else
+                        return Usage();
                     break;
                 case "--db" when mode == "--dry-run":
                     database = args[i + 1];
@@ -45,6 +49,9 @@ public static class Program
                 WakeTasks.StartMonitor();
                 return 0;
             }
+
+            if (mode is "--plan" or "--wake-check")
+                return await RunLegacyOrcaCycle(mode, TimeSpan.FromMinutes(lead));
 
             var monitor = new OpenBotMonitor(new OpenBotReader(database), new WakePlan(TimeSpan.FromMinutes(lead)));
             if (mode == "--dry-run")
@@ -74,6 +81,26 @@ public static class Program
         }
     }
 
+    private static async Task<int> RunLegacyOrcaCycle(string mode, TimeSpan lead)
+    {
+        var service = new PowerManagerService(new OrcaCliClient(), new TaskSchedulerService(), new UserActivityMonitor());
+        if (mode == "--plan")
+        {
+            await service.PlanNextWakeAsync(lead);
+            return 0;
+        }
+
+        using var cancellation = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            cancellation.Cancel();
+        };
+        bool completed = await service.RunWakeCycleAsync(
+            TimeSpan.FromHours(2), TimeSpan.FromSeconds(30), cancellation.Token);
+        return completed ? 0 : 1;
+    }
+
     internal static string SafeError(Exception error) => error switch
     {
         Win32Exception win32 => $"Win32 {win32.NativeErrorCode}",
@@ -83,7 +110,7 @@ public static class Program
 
     private static int Usage()
     {
-        Console.Error.WriteLine("Uso: OrcaPowerManager [--dry-run [--db caminho] | --monitor] [--lead-minutes 1..60]");
+        Console.Error.WriteLine("Uso: OrcaPowerManager [--dry-run [--db caminho] | --monitor | --wake | --plan [--lead-minutes 1..60] | --wake-check]");
         return 2;
     }
 }

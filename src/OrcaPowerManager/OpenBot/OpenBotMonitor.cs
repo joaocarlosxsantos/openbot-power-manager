@@ -96,7 +96,6 @@ internal sealed class OpenBotMonitor(OpenBotReader reader, WakePlan plan)
     {
         string line = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] {message}";
         Console.WriteLine(line);
-        Directory.CreateDirectory(LogDirectory);
-        File.AppendAllText(Path.Combine(LogDirectory, "openbot-power.log"), line + Environment.NewLine);
+        BestEffortLog.TryAppend(Path.Combine(LogDirectory, "openbot-power.log"), line);
     }
 }
