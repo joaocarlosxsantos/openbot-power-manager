@@ -1,0 +1,36 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{1C8F4D82-D7BD-426A-BA1F-F1D07315452B}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OrcaPowerManager", "src\OrcaPowerManager\OrcaPowerManager.csproj", "{174CE2A3-5688-4B68-A31F-AA190C9BDA5D}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{9AEDEF87-EE37-49D1-B058-89AE22CC0A58}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OrcaPowerManager.Tests", "tests\OrcaPowerManager.Tests\OrcaPowerManager.Tests.csproj", "{71578D56-13AD-4810-B313-BDD6328246CE}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{174CE2A3-5688-4B68-A31F-AA190C9BDA5D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{174CE2A3-5688-4B68-A31F-AA190C9BDA5D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{174CE2A3-5688-4B68-A31F-AA190C9BDA5D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{174CE2A3-5688-4B68-A31F-AA190C9BDA5D}.Release|Any CPU.Build.0 = Release|Any CPU
+		{71578D56-13AD-4810-B313-BDD6328246CE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{71578D56-13AD-4810-B313-BDD6328246CE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{71578D56-13AD-4810-B313-BDD6328246CE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{71578D56-13AD-4810-B313-BDD6328246CE}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{174CE2A3-5688-4B68-A31F-AA190C9BDA5D} = {1C8F4D82-D7BD-426A-BA1F-F1D07315452B}
+		{71578D56-13AD-4810-B313-BDD6328246CE} = {9AEDEF87-EE37-49D1-B058-89AE22CC0A58}
+	EndGlobalSection
+EndGlobal
