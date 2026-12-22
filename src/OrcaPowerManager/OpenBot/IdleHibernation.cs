@@ -5,29 +5,53 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using OrcaPowerManager.Interop;
 using OrcaPowerManager.Services;
 
 namespace OrcaPowerManager.OpenBot;
 
 internal enum OrcaActivity { Idle, Working, Unknown }
 
+internal enum DisplayState { Inactive, Required, Unknown }
+
 internal sealed record IdleHooks(
     Func<CancellationToken, Task<(OrcaActivity Activity, string? Detail)>> QueryOrca,
     Func<TimeSpan> InputIdle,
     Func<bool> ProtectedRunning,
+    Func<(DisplayState State, string? Detail)> DisplayRequired,
     Func<bool> Hibernate)
 {
     public static IdleHooks Create()
     {
         var user = new UserActivityMonitor();
         return new IdleHooks(new OrcaProbe().QueryAsync, user.GetIdleDuration,
-            () => IsProtectedRunning(user), ShutdownHibernate);
+            () => IsProtectedRunning(user.IsGameOrProtectedProcessRunning),
+            () => CheckDisplayRequired(PowrProf.QuerySystemExecutionState),
+            ShutdownHibernate);
     }
 
-    private static bool IsProtectedRunning(UserActivityMonitor user)
+    internal static bool IsProtectedRunning(Func<bool> check)
     {
-        try { return user.IsGameOrProtectedProcessRunning(); }
+        try { return check(); }
         catch { return true; } // sem saber, nao hiberna nem derruba o monitor
+    }
+
+    internal static (DisplayState State, string? Detail) CheckDisplayRequired(
+        Func<(bool Ok, uint State, int Status)> query)
+    {
+        try
+        {
+            var (ok, state, status) = query();
+            if (!ok)
+                return (DisplayState.Unknown, $"NTSTATUS 0x{unchecked((uint)status):X8}");
+            return (state & PowrProf.EsDisplayRequired) != 0
+                ? (DisplayState.Required, null)
+                : (DisplayState.Inactive, null);
+        }
+        catch (Exception error)
+        {
+            return (DisplayState.Unknown, Program.SafeError(error));
+        }
     }
 
     // S4 sem desabilitar despertadores; shutdown.exe cuida do privilegio necessario.
@@ -46,11 +70,14 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
     private static readonly TimeSpan TimerWakeIdle = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan UserIdle = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan RoutineWindow = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan EarlyWakeMargin = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan TimerWakeTolerance = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan ResumeInputGrace = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan OrcaInterval = TimeSpan.FromMinutes(1);
 
     private DateTimeOffset _since = start; // retomada, fim de rotina ou fim de agente
-    private DateTimeOffset? _timerWake;
+    private DateTimeOffset _resumeGraceUntil = DateTimeOffset.MinValue;
+    private bool _timerWake;
     private bool _armed; // houve atividade ou despertar sem input depois: segurar o PC ate hibernar
     private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
     private DateTimeOffset _nextAttempt = DateTimeOffset.MinValue;
@@ -58,16 +85,21 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
     private string? _detail;
 
     public DateTimeOffset[] Wakes { get; set; } = [];
+    public RecoverySchedule? Recovery { get; set; }
     public string? Note { get; private set; }
 
     public void Resumed(DateTimeOffset previousPoll, DateTimeOffset now)
     {
-        _timerWake = null;
+        _timerWake = false;
+        var latest = now + EarlyWakeMargin;
         foreach (var wake in Wakes)
-            if (wake > previousPoll && wake <= now && now - wake <= TimerWakeTolerance)
-                _timerWake = wake;
-        _armed = _timerWake != null;
+            if (wake > previousPoll && wake <= latest && now - wake <= TimerWakeTolerance)
+                _timerWake = true;
+        if (!_timerWake && Recovery?.Matches(previousPoll, now, EarlyWakeMargin, TimerWakeTolerance) == true)
+            _timerWake = true;
+        _armed = _timerWake;
         _since = now;
+        _resumeGraceUntil = now + ResumeInputGrace;
         _nextPoll = DateTimeOffset.MinValue;
     }
 
@@ -78,7 +110,7 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
         bool routinePending,
         DateTimeOffset[] dueTimes,
         Func<Task<bool>> confirm,
-        Func<bool> hibernate,
+        Func<(bool Succeeded, bool Renewed)> hibernate,
         CancellationToken token)
     {
         bool polled = now >= _nextPoll;
@@ -92,43 +124,87 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
         }
 
         var lastInput = now - hooks.InputIdle();
-        if (lastInput > _timerWake)
-            _timerWake = null;
-        if (lastInput > _since)
+        bool hasPostResumeInput = lastInput > _resumeGraceUntil;
+        if (hasPostResumeInput)
+            _timerWake = false;
+        if (hasPostResumeInput && lastInput > _since)
             _armed = false;
 
-        bool protectedRunning = _armed && hooks.ProtectedRunning();
-        bool hold = _orca != OrcaActivity.Idle || (_armed && !protectedRunning);
+        bool? protectedRunning = _armed ? hooks.ProtectedRunning() : null;
+        (DisplayState State, string? Detail)? display = _armed ? hooks.DisplayRequired() : null;
+        bool hold = _orca != OrcaActivity.Idle ||
+            (_armed && protectedRunning != true && display?.State != DisplayState.Required);
         Note = _orca == OrcaActivity.Unknown ? $"Orca: consulta falhou ({_detail})"
-            : _orca == OrcaActivity.Working ? "Orca: agente trabalhando" : null;
+            : _orca == OrcaActivity.Working ? "Orca: agente trabalhando"
+            : display?.State == DisplayState.Unknown ? $"estado da tela: consulta falhou ({display.Value.Detail})"
+            : null;
 
-        var idle = now - (lastInput > _since ? lastInput : _since);
-        if (idle < (_timerWake != null ? TimerWakeIdle : UserIdle) || now < _nextAttempt)
+        var effectiveInput = hasPostResumeInput ? lastInput : DateTimeOffset.MinValue;
+        var idle = now - (effectiveInput > _since ? effectiveInput : _since);
+        if (idle < (_timerWake ? TimerWakeIdle : UserIdle) || now < _nextAttempt)
             return hold;
         if (_orca != OrcaActivity.Idle || routineActive || routinePending || RoutineSoon(dueTimes, now))
             return hold;
-        if (hooks.ProtectedRunning())
+
+        protectedRunning ??= hooks.ProtectedRunning();
+        if (protectedRunning.Value)
         {
             Note = "hibernacao bloqueada: jogo ou processo protegido em execucao";
             return hold;
         }
 
-        // Releitura imediatamente antes de hibernar (sem repetir a consulta feita neste ciclo).
-        if (!polled)
-            await PollOrca(now, token).ConfigureAwait(false);
-        if (_orca != OrcaActivity.Idle || hooks.InputIdle() < idle || hooks.ProtectedRunning() ||
-            !await confirm().ConfigureAwait(false))
+        display ??= hooks.DisplayRequired();
+        if (display.Value.State != DisplayState.Inactive)
         {
-            _nextAttempt = now + OrcaInterval;
-            return true;
+            Note = display.Value.State == DisplayState.Required
+                ? "hibernacao bloqueada: tela mantida ligada por outro aplicativo"
+                : $"hibernacao bloqueada: falha ao consultar estado da tela ({display.Value.Detail})";
+            return hold;
         }
 
-        bool succeeded = hibernate();
+        // Releitura imediatamente antes de hibernar (sem repetir consultas ja feitas neste ciclo).
+        if (!polled)
+        {
+            await PollOrca(now, token).ConfigureAwait(false);
+            protectedRunning = hooks.ProtectedRunning();
+            display = hooks.DisplayRequired();
+        }
+        var recheckIdle = hooks.InputIdle();
+        bool newInput = now - recheckIdle > _resumeGraceUntil && recheckIdle < idle;
+        if (_orca != OrcaActivity.Idle || newInput || protectedRunning.Value ||
+            display.Value.State != DisplayState.Inactive || !await confirm().ConfigureAwait(false))
+        {
+            if (newInput)
+            {
+                _timerWake = false;
+                _armed = false;
+            }
+            if (_orca == OrcaActivity.Unknown)
+                Note = $"Orca: consulta falhou ({_detail})";
+            else if (_orca == OrcaActivity.Working)
+                Note = "Orca: agente trabalhando";
+            else if (protectedRunning.Value)
+                Note = "hibernacao bloqueada: jogo ou processo protegido em execucao";
+            else if (display.Value.State == DisplayState.Required)
+                Note = "hibernacao bloqueada: tela mantida ligada por outro aplicativo";
+            else if (display.Value.State == DisplayState.Unknown)
+                Note = $"hibernacao bloqueada: falha ao consultar estado da tela ({display.Value.Detail})";
+            _nextAttempt = now + OrcaInterval;
+            if (newInput)
+                return _orca != OrcaActivity.Idle;
+            if (protectedRunning.Value || display.Value.State == DisplayState.Required)
+                return _orca != OrcaActivity.Idle;
+            return display.Value.State == DisplayState.Unknown ? hold : true;
+        }
+
+        var (succeeded, renewed) = hibernate();
         Note = succeeded ? null : "falha ao hibernar";
-        _timerWake = null;
-        _armed = false;
+        _timerWake = false;
         _nextPoll = DateTimeOffset.MinValue;
-        return false;
+        if (!succeeded)
+            return hold;
+        _armed = false;
+        return renewed ? true : hold;
     }
 
     // O relogio recomeca na volta, mesmo que curta demais para ser detectada como retomada.
@@ -158,18 +234,25 @@ internal sealed class OrcaProbe
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "orca");
     private static readonly string CliPath = Path.Combine(InstallDirectory, "resources", "bin", "orca.exe");
     // Com o ciclo de 5 s, fica abaixo dos 10 s que o desinstalador espera pela confirmacao de parada.
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(4);
 
-    private readonly Func<string[], CancellationToken, Task<string>> _run;
+    private readonly Func<string[], CancellationToken, Task<(int ExitCode, string Output)>> _run;
     private readonly Func<bool> _cliExists;
     private readonly Func<bool> _notInstalled;
+    private readonly TimeSpan _timeout;
 
-    public OrcaProbe(Func<string[], CancellationToken, Task<string>>? run = null,
-        Func<bool>? cliExists = null, Func<bool>? notInstalled = null)
+    public OrcaProbe()
+        : this(null)
+    {
+    }
+
+    internal OrcaProbe(Func<string[], CancellationToken, Task<(int ExitCode, string Output)>>? run,
+        Func<bool>? cliExists = null, Func<bool>? notInstalled = null, TimeSpan? timeout = null)
     {
         _run = run ?? RunCli;
         _cliExists = cliExists ?? (() => File.Exists(CliPath));
         _notInstalled = notInstalled ?? NotInstalled;
+        _timeout = timeout ?? DefaultTimeout;
     }
 
     public async Task<(OrcaActivity Activity, string? Detail)> QueryAsync(CancellationToken token)
@@ -180,24 +263,37 @@ internal sealed class OrcaProbe
                 return _notInstalled() ? (OrcaActivity.Idle, null) : (OrcaActivity.Unknown, "CLI ausente");
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(Timeout);
+            timeout.CancelAfter(_timeout);
 
-            using (var status = Parse(await _run(["status", "--json"], timeout.Token).ConfigureAwait(false)))
+            var (statusExit, statusOutput) = await _run(["status", "--environment", "local", "--json"], timeout.Token)
+                .ConfigureAwait(false);
+            if (statusExit != 0)
+                return (OrcaActivity.Unknown, $"CLI exit {statusExit}");
+
+            using (var status = Parse(statusOutput))
             {
                 var result = status.RootElement.GetProperty("result");
                 var app = result.GetProperty("app");
-                if (!app.GetProperty("running").GetBoolean())
-                {
-                    return app.TryGetProperty("restarting", out _)
-                        ? (OrcaActivity.Unknown, "Orca reiniciando")
-                        : (OrcaActivity.Idle, null);
-                }
-                if (!result.GetProperty("runtime").GetProperty("reachable").GetBoolean())
+                bool restarting = app.TryGetProperty("restarting", out var restartingProp) &&
+                    restartingProp.ValueKind is not (JsonValueKind.False or JsonValueKind.Null);
+                if (restarting)
+                    return (OrcaActivity.Unknown, "Orca reiniciando");
+
+                bool appRunning = app.GetProperty("running").GetBoolean();
+                bool runtimeReachable = result.GetProperty("runtime").GetProperty("reachable").GetBoolean();
+                if (!appRunning && !runtimeReachable)
+                    return (OrcaActivity.Idle, null);
+                if (!runtimeReachable)
                     return (OrcaActivity.Unknown, "runtime inacessivel");
             }
 
-            using var list = Parse(await _run(["agent", "list", "--state", "working", "--json"], timeout.Token)
-                .ConfigureAwait(false));
+            var (listExit, listOutput) = await _run(
+                    ["agent", "list", "--environment", "local", "--state", "working", "--json"], timeout.Token)
+                .ConfigureAwait(false);
+            if (listExit != 0)
+                return (OrcaActivity.Unknown, $"CLI exit {listExit}");
+
+            using var list = Parse(listOutput);
             var agents = list.RootElement.GetProperty("result");
             if (agents.GetProperty("agents").GetArrayLength() > 0)
                 return (OrcaActivity.Working, null);
@@ -228,9 +324,13 @@ internal sealed class OrcaProbe
         return !Directory.Exists(InstallDirectory) && processes.Length == 0;
     }
 
-    private static async Task<string> RunCli(string[] arguments, CancellationToken token)
+    private static Task<(int ExitCode, string Output)> RunCli(string[] arguments, CancellationToken token) =>
+        RunProcess(CliPath, arguments, token);
+
+    internal static async Task<(int ExitCode, string Output)> RunProcess(
+        string executablePath, string[] arguments, CancellationToken token)
     {
-        var start = new ProcessStartInfo(CliPath)
+        var start = new ProcessStartInfo(executablePath)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -252,7 +352,7 @@ internal sealed class OrcaProbe
             var errors = process.StandardError.ReadToEndAsync(token);
             await process.WaitForExitAsync(token).ConfigureAwait(false);
             await errors.ConfigureAwait(false);
-            return await output.ConfigureAwait(false);
+            return (process.ExitCode, await output.ConfigureAwait(false));
         }
         catch
         {

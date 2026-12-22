@@ -31,12 +31,14 @@ internal sealed class WakePlan
     }
 
     public DateTimeOffset[] FutureWakes(OpenBotState state, DateTimeOffset now) => state.DueTimes
-        .Where(t => t > now.Add(_lead))
+        .Where(t => !IsWakeDueOrPast(t, now))
         .Select(t => TruncateToSecond(t.ToUniversalTime().Subtract(_lead)))
-        .Where(t => t > now)
         .Distinct().OrderBy(t => t).Take(46).ToArray();
 
     public bool GraceStateUnknown => _stateUnknown;
+
+    private bool IsWakeDueOrPast(DateTimeOffset dueTime, DateTimeOffset now) =>
+        dueTime <= now.Add(_lead) || TruncateToSecond(dueTime.ToUniversalTime().Subtract(_lead)) <= now;
 
     private static DateTimeOffset TruncateToSecond(DateTimeOffset value) =>
         new(value.Year, value.Month, value.Day, value.Hour, value.Minute, value.Second, TimeSpan.Zero);
@@ -48,7 +50,7 @@ internal sealed class WakePlan
             if (_persistenceWriteFailed && PersistHold()) _stateUnknown = false;
             return true;
         }
-        var due = state.DueTimes.Where(t => t <= now.Add(_lead)).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
+        var due = state.DueTimes.Where(t => IsWakeDueOrPast(t, now)).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
         if (due != DateTimeOffset.MinValue && due.Add(Grace) > _holdUntil)
         {
             _holdUntil = due.Add(Grace);

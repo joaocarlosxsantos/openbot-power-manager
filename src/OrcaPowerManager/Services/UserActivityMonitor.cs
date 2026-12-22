@@ -30,24 +30,33 @@ public class UserActivityMonitor : IUserActivityMonitor
         return GetIdleDuration() >= threshold;
     }
 
-    public bool IsGameOrProtectedProcessRunning()
+    public bool IsGameOrProtectedProcessRunning() =>
+        HasGameProcess(Process.GetProcesses());
+
+    internal static bool HasGameProcess(Process[] processes, Func<Process, string>? getName = null)
     {
-        var processes = Process.GetProcesses();
-        foreach (var p in processes)
+        getName ??= static p => p.ProcessName;
+        try
         {
-            try
+            foreach (var p in processes)
             {
-                if (IsGameProcess(p.ProcessName))
+                try
                 {
-                    return true;
+                    if (IsGameProcess(getName(p)))
+                        return true;
+                }
+                catch
+                {
+                    // Processos com acesso negado são ignorados
                 }
             }
-            catch
-            {
-                // Processos com acesso negado são ignorados
-            }
-        }
 
-        return false;
+            return false;
+        }
+        finally
+        {
+            foreach (var p in processes)
+                p.Dispose();
+        }
     }
 }

@@ -2,9 +2,36 @@ using System;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace OrcaPowerManager.OpenBot;
+
+internal sealed record RecoverySchedule(DateTimeOffset StartBoundary, TimeSpan Interval, DateTimeOffset? EndBoundary)
+{
+    public bool Matches(DateTimeOffset previousPoll, DateTimeOffset now, TimeSpan earlyMargin, TimeSpan lateTolerance)
+    {
+        var latest = now + earlyMargin;
+        if (latest < StartBoundary)
+            return false;
+
+        DateTimeOffset occurrence;
+        if (Interval <= TimeSpan.Zero)
+        {
+            occurrence = StartBoundary;
+        }
+        else
+        {
+            long steps = (latest - StartBoundary).Ticks / Interval.Ticks;
+            occurrence = StartBoundary.AddTicks(steps * Interval.Ticks);
+        }
+
+        if (EndBoundary is DateTimeOffset end && occurrence > end)
+            return false;
+
+        return occurrence > previousPoll && occurrence <= latest && now - occurrence <= lateTolerance;
+    }
+}
 
 internal static class WakeTasks
 {
@@ -14,7 +41,7 @@ internal static class WakeTasks
     private const int Update = 4;
     private const int InteractiveToken = 3;
 
-    public static void Apply(DateTimeOffset[] times)
+    public static RecoverySchedule? Apply(DateTimeOffset[] times)
     {
         dynamic folder = RootFolder();
         dynamic task = folder.GetTask(Wake);
@@ -22,9 +49,90 @@ internal static class WakeTasks
             throw new InvalidOperationException("Tarefa de despertar desabilitada.");
 
         string original = task.Xml;
+        var recovery = ParseRecoverySchedule(original);
         string? replacement = UpdatedXml(original, times);
         if (replacement != null)
             folder.RegisterTask(Wake, replacement, Update, null, null, InteractiveToken, null);
+        return recovery;
+    }
+
+    internal static RecoverySchedule? ParseRecoverySchedule(string xml)
+    {
+        try
+        {
+            var document = XDocument.Parse(xml);
+            VerifyMarker(document);
+            XNamespace ns = document.Root!.Name.Namespace;
+            var trigger = document.Root.Element(ns + "Triggers")?.Elements().FirstOrDefault(t =>
+                (string?)t.Attribute("id") == "OpenBotRecovery" &&
+                (t.Name == ns + "TimeTrigger" || t.Name == ns + "CalendarTrigger"));
+            if (trigger == null)
+                return null;
+
+            string? enabledText = trigger.Element(ns + "Enabled")?.Value.Trim();
+            if (string.Equals(enabledText, "false", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            string? startText = trigger.Element(ns + "StartBoundary")?.Value.Trim();
+            if (string.IsNullOrWhiteSpace(startText) ||
+                !DateTimeOffset.TryParse(startText, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeLocal | DateTimeStyles.RoundtripKind, out var start))
+                return null;
+            start = start.ToUniversalTime();
+
+            DateTimeOffset? endBoundary = null;
+            string? endText = trigger.Element(ns + "EndBoundary")?.Value.Trim();
+            if (!string.IsNullOrWhiteSpace(endText) &&
+                DateTimeOffset.TryParse(endText, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeLocal | DateTimeStyles.RoundtripKind, out var parsedEnd))
+                endBoundary = parsedEnd.ToUniversalTime();
+
+            TimeSpan interval = TimeSpan.Zero;
+            if (trigger.Name == ns + "TimeTrigger")
+            {
+                var repetition = trigger.Element(ns + "Repetition");
+                string? intervalText = repetition?.Element(ns + "Interval")?.Value.Trim();
+                if (!string.IsNullOrWhiteSpace(intervalText))
+                {
+                    var parsedInterval = XmlConvert.ToTimeSpan(intervalText);
+                    if (parsedInterval > TimeSpan.Zero)
+                        interval = parsedInterval;
+                }
+
+                string? durationText = repetition?.Element(ns + "Duration")?.Value.Trim();
+                if (!string.IsNullOrWhiteSpace(durationText))
+                {
+                    var parsedDuration = XmlConvert.ToTimeSpan(durationText);
+                    if (parsedDuration > TimeSpan.Zero)
+                    {
+                        var repetitionEnd = start + parsedDuration;
+                        endBoundary = endBoundary is DateTimeOffset existing && existing < repetitionEnd
+                            ? existing
+                            : repetitionEnd;
+                    }
+                }
+            }
+            else if (trigger.Name == ns + "CalendarTrigger")
+            {
+                var byDay = trigger.Element(ns + "ScheduleByDay");
+                if (byDay != null)
+                {
+                    string? daysText = byDay.Element(ns + "DaysInterval")?.Value.Trim();
+                    int days = string.IsNullOrWhiteSpace(daysText) ? 1
+                        : int.TryParse(daysText, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedDays) && parsedDays >= 1
+                            ? parsedDays
+                            : 0;
+                    if (days >= 1)
+                        interval = TimeSpan.FromDays(days);
+                }
+            }
+
+            return new RecoverySchedule(start, interval, endBoundary);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static void StartMonitor()

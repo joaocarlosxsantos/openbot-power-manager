@@ -40,19 +40,23 @@ internal sealed class OpenBotMonitor
         return state.Error != null || (childReason != null && childReason.StartsWith("processos:")) ? 2 : 0;
     }
 
-    public Task Run(CancellationToken cancellationToken) =>
-        Run(cancellationToken, () => new MonitorStopSignal(), () => new PowerRequest(),
-            () => DateTimeOffset.UtcNow, (delay, token) => Task.Delay(delay, token), WakeTasks.Apply,
-            IdleHooks.Create());
+    public Task Run(CancellationToken cancellationToken)
+    {
+        RecoverySchedule? recovery = null;
+        return Run(cancellationToken, () => new MonitorStopSignal(), () => new PowerRequest(),
+            () => DateTimeOffset.UtcNow, null, wakes => recovery = WakeTasks.Apply(wakes),
+            IdleHooks.Create(), () => recovery);
+    }
 
     internal async Task Run(
         CancellationToken cancellationToken,
         Func<MonitorStopSignal> createStopSignal,
         Func<PowerRequest> createPowerRequest,
         Func<DateTimeOffset> utcNow,
-        Func<TimeSpan, CancellationToken, Task> delay,
+        Func<TimeSpan, CancellationToken, Task>? delay,
         Action<DateTimeOffset[]> applyWakes,
-        IdleHooks? idleHooks = null) // null: nunca hiberna
+        IdleHooks? idleHooks = null, // null: nunca hiberna
+        Func<RecoverySchedule?>? getRecovery = null)
     {
         using var stopSignal = createStopSignal();
         using var power = createPowerRequest();
@@ -64,6 +68,8 @@ internal sealed class OpenBotMonitor
         var resumedUntil = DateTimeOffset.MinValue;
         plan.ExtendGrace(previousPoll + WakePlan.Grace);
         var hibernation = idleHooks is null ? null : new IdleHibernation(idleHooks, previousPoll);
+        if (hibernation != null && getRecovery?.Invoke() is RecoverySchedule initialRecovery)
+            hibernation.Recovery = initialRecovery;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -102,18 +108,21 @@ internal sealed class OpenBotMonitor
             {
                 power.Set(true);
                 wakeHealth.Check(wakes, now, applyWakes);
+                if (hibernation != null && wakeHealth.Error == null && getRecovery?.Invoke() is RecoverySchedule recovery)
+                    hibernation.Recovery = recovery;
             }
             hold |= wakeHealth.Error != null;
             if (hibernation != null)
             {
+                if (state.Error == null)
+                    hibernation.Wakes = wakes;
                 bool routineActive = state.Active || state.Error != null || childReason != null;
                 bool routinePending = plan.NeedsPower(state, now) || now < resumedUntil;
                 if (hold) power.Set(true); // sem soltar o request enquanto a regra e avaliada
                 hold |= await hibernation.Step(now, routineActive, routinePending, state.DueTimes,
-                    () => Task.FromResult(ConfirmHibernation(now, wakeHealth, applyWakes)),
+                    () => Task.FromResult(ConfirmHibernation(now, wakeHealth, applyWakes, hibernation, getRecovery)),
                     () => Hibernate(idleHooks!, hibernation, power, utcNow),
                     cancellationToken).ConfigureAwait(false);
-                hibernation.Wakes = wakes;
             }
             power.Set(hold);
 
@@ -131,12 +140,16 @@ internal sealed class OpenBotMonitor
                 writeLog(message);
                 previousMessage = message;
             }
-            await delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+            if (delay != null)
+                await delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+            else
+                await stopSignal.WaitForStopAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
         }
     }
 
     // Rele a agenda e reagenda os despertadores antes de hibernar; sem rotina futura, a falha nao bloqueia.
-    private bool ConfirmHibernation(DateTimeOffset now, WakeHealth wakeHealth, Action<DateTimeOffset[]> applyWakes)
+    private bool ConfirmHibernation(DateTimeOffset now, WakeHealth wakeHealth, Action<DateTimeOffset[]> applyWakes,
+        IdleHibernation hibernation, Func<RecoverySchedule?>? getRecovery)
     {
         var state = reader.Read();
         if (state.Active || state.Error != null || ChildReason(now) != null || plan.NeedsPower(state, now) ||
@@ -144,13 +157,18 @@ internal sealed class OpenBotMonitor
             return false;
         var wakes = plan.FutureWakes(state, now);
         wakeHealth.Check(wakes, now, applyWakes);
+        if (wakeHealth.Error == null && getRecovery?.Invoke() is RecoverySchedule recovery)
+            hibernation.Recovery = recovery;
         if (wakeHealth.Error == null || wakes.Length == 0)
+        {
+            hibernation.Wakes = wakes;
             return true;
+        }
         writeLog($"Hibernacao adiada: falha ao agendar o despertar ({wakeHealth.Error}).");
         return false;
     }
 
-    private bool Hibernate(IdleHooks hooks, IdleHibernation hibernation, PowerRequest power,
+    private (bool Succeeded, bool Renewed) Hibernate(IdleHooks hooks, IdleHibernation hibernation, PowerRequest power,
         Func<DateTimeOffset> utcNow)
     {
         writeLog("Ocioso: hibernando.");
@@ -164,9 +182,21 @@ internal sealed class OpenBotMonitor
             writeLog($"Hibernar: {Program.SafeError(error)}");
         }
         hibernation.Restart(utcNow());
-        power.Renew();
+        bool renewed = false;
+        if (succeeded)
+        {
+            try
+            {
+                power.Renew();
+                renewed = true;
+            }
+            catch (Exception error)
+            {
+                writeLog($"Renovar protecao de energia: {Program.SafeError(error)}");
+            }
+        }
         writeLog(succeeded ? "Retorno da chamada de hibernacao." : "Falha ao hibernar.");
-        return succeeded;
+        return (succeeded, renewed);
     }
 
     private string? ChildReason(DateTimeOffset now)
