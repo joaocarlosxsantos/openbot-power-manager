@@ -21,7 +21,13 @@ internal sealed record IdleHooks(
     {
         var user = new UserActivityMonitor();
         return new IdleHooks(new OrcaProbe().QueryAsync, user.GetIdleDuration,
-            user.IsGameOrProtectedProcessRunning, ShutdownHibernate);
+            () => IsProtectedRunning(user), ShutdownHibernate);
+    }
+
+    private static bool IsProtectedRunning(UserActivityMonitor user)
+    {
+        try { return user.IsGameOrProtectedProcessRunning(); }
+        catch { return true; } // sem saber, nao hiberna nem derruba o monitor
     }
 
     // S4 sem desabilitar despertadores; shutdown.exe cuida do privilegio necessario.
@@ -47,6 +53,7 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
     private DateTimeOffset? _timerWake;
     private bool _armed; // houve atividade ou despertar sem input depois: segurar o PC ate hibernar
     private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextAttempt = DateTimeOffset.MinValue;
     private OrcaActivity _orca = OrcaActivity.Unknown;
     private string? _detail;
 
@@ -74,7 +81,8 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
         Func<bool> hibernate,
         CancellationToken token)
     {
-        if (now >= _nextPoll)
+        bool polled = now >= _nextPoll;
+        if (polled)
             await PollOrca(now, token).ConfigureAwait(false);
 
         if (routineActive || _orca != OrcaActivity.Idle)
@@ -95,7 +103,7 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
             : _orca == OrcaActivity.Working ? "Orca: agente trabalhando" : null;
 
         var idle = now - (lastInput > _since ? lastInput : _since);
-        if (idle < (_timerWake != null ? TimerWakeIdle : UserIdle))
+        if (idle < (_timerWake != null ? TimerWakeIdle : UserIdle) || now < _nextAttempt)
             return hold;
         if (_orca != OrcaActivity.Idle || routineActive || routinePending || RoutineSoon(dueTimes, now))
             return hold;
@@ -105,11 +113,15 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
             return hold;
         }
 
-        // Releitura imediatamente antes de hibernar.
-        await PollOrca(now, token).ConfigureAwait(false);
+        // Releitura imediatamente antes de hibernar (sem repetir a consulta feita neste ciclo).
+        if (!polled)
+            await PollOrca(now, token).ConfigureAwait(false);
         if (_orca != OrcaActivity.Idle || hooks.InputIdle() < idle || hooks.ProtectedRunning() ||
             !await confirm().ConfigureAwait(false))
+        {
+            _nextAttempt = now + OrcaInterval;
             return true;
+        }
 
         bool succeeded = hibernate();
         Note = succeeded ? null : "falha ao hibernar";
@@ -145,8 +157,8 @@ internal sealed class OrcaProbe
     private static readonly string InstallDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "orca");
     private static readonly string CliPath = Path.Combine(InstallDirectory, "resources", "bin", "orca.exe");
-    // Abaixo dos 10 s que o desinstalador espera pela confirmacao de parada.
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(8);
+    // Com o ciclo de 5 s, fica abaixo dos 10 s que o desinstalador espera pela confirmacao de parada.
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(4);
 
     private readonly Func<string[], CancellationToken, Task<string>> _run;
     private readonly Func<bool> _cliExists;

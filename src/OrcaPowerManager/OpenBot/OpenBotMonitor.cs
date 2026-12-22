@@ -108,7 +108,7 @@ internal sealed class OpenBotMonitor
             {
                 bool routineActive = state.Active || state.Error != null || childReason != null;
                 bool routinePending = plan.NeedsPower(state, now) || now < resumedUntil;
-                power.Set(hold);
+                if (hold) power.Set(true); // sem soltar o request enquanto a regra e avaliada
                 hold |= await hibernation.Step(now, routineActive, routinePending, state.DueTimes,
                     () => Task.FromResult(ConfirmHibernation(now, wakeHealth, applyWakes)),
                     () => Hibernate(idleHooks!, hibernation, power, utcNow),

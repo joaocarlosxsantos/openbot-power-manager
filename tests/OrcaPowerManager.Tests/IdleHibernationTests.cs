@@ -27,6 +27,8 @@ public sealed class IdleHibernationTests
         public OrcaActivity Orca = OrcaActivity.Idle;
         public List<DateTimeOffset> Hibernations { get; } = new();
         public List<string> Log { get; } = new();
+        public List<bool> HeldAtHibernate { get; } = new();
+        public List<bool> HeldAtQuery { get; } = new();
 
         public void Routine(string dueTime)
         {
@@ -50,12 +52,17 @@ public sealed class IdleHibernationTests
             string suffix = Guid.NewGuid().ToString("N");
             nint handle = 100;
             var hooks = new IdleHooks(
-                _ => Task.FromResult((Orca, Orca == OrcaActivity.Unknown ? "Teste" : null)),
+                _ =>
+                {
+                    if (Orca == OrcaActivity.Working) HeldAtQuery.Add(Held);
+                    return Task.FromResult((Orca, Orca == OrcaActivity.Unknown ? "Teste" : null));
+                },
                 () => UserPresent ? TimeSpan.Zero : Now - LastInput,
                 () => Protected,
                 () =>
                 {
                     Hibernations.Add(Now);
+                    HeldAtHibernate.Add(Held);
                     return HibernateResult;
                 });
 
@@ -108,6 +115,7 @@ public sealed class IdleHibernationTests
         AssertBetween(sim.Hibernations[0], "10:30:00", "10:31:00");
         AssertBetween(sim.Hibernations[1], "11:06:30", "11:08:00");
         Assert.True(heldAfterGrace);
+        Assert.True(sim.HeldAtHibernate[1]); // despertar por timer: request mantido ate a chamada
     }
 
     [Fact]
@@ -141,6 +149,7 @@ public sealed class IdleHibernationTests
         });
 
         Assert.True(held);
+        Assert.DoesNotContain(false, sim.HeldAtQuery); // sem intervalo sem request durante a consulta
         AssertBetween(Assert.Single(sim.Hibernations), "11:29:00", "11:32:00");
     }
 
@@ -220,6 +229,8 @@ public sealed class IdleHibernationTests
         await sim.RunUntil("12:00:00");
 
         Assert.Empty(sim.Hibernations);
+        // Uma tentativa por minuto, nao uma por ciclo (30 s na simulacao).
+        Assert.InRange(sim.Log.FindAll(line => line.StartsWith("Hibernacao adiada")).Count, 1, 95);
     }
 
     [Fact]

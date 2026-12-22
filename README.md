@@ -32,7 +32,7 @@ O monitor executa `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`, somente
 1. `status --json`: com `app.running: false` o Orca está fechado e conta como zero agentes.
 2. `agent list --state working --json`: qualquer item é um agente trabalhando. `blocked`, `waiting` e `done` não contam, porque esperam uma pessoa ou já terminaram.
 
-CLI ausente, erro, JSON inesperado, lista truncada ou mais de 8 segundos de espera: o monitor não hiberna, mantém o PC acordado e registra no log. Se o Orca não está instalado (sem a pasta e sem processo `Orca`), conta como zero agentes. A consulta só enxerga o computador local.
+CLI ausente, erro, JSON inesperado, lista truncada ou mais de 4 segundos de espera: o monitor não hiberna, mantém o PC acordado e registra no log. Se o Orca não está instalado (sem a pasta e sem processo `Orca`), conta como zero agentes. A consulta só enxerga o computador local.
 
 ## Requisitos
 
