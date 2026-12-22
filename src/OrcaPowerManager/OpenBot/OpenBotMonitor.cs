@@ -40,15 +40,25 @@ internal sealed class OpenBotMonitor
         return state.Error != null || (childReason != null && childReason.StartsWith("processos:")) ? 2 : 0;
     }
 
-    public async Task Run(CancellationToken cancellationToken)
+    public Task Run(CancellationToken cancellationToken) =>
+        Run(cancellationToken, () => new MonitorStopSignal(), () => new PowerRequest(),
+            () => DateTimeOffset.UtcNow, (delay, token) => Task.Delay(delay, token), WakeTasks.Apply);
+
+    internal async Task Run(
+        CancellationToken cancellationToken,
+        Func<MonitorStopSignal> createStopSignal,
+        Func<PowerRequest> createPowerRequest,
+        Func<DateTimeOffset> utcNow,
+        Func<TimeSpan, CancellationToken, Task> delay,
+        Action<DateTimeOffset[]> applyWakes)
     {
-        using var stopSignal = new MonitorStopSignal();
-        using var power = new PowerRequest();
+        using var stopSignal = createStopSignal();
+        using var power = createPowerRequest();
         power.Set(true);
         writeLog("Monitor iniciado.");
         var wakeHealth = new WakeHealth();
         string? previousMessage = null;
-        var previousPoll = DateTimeOffset.UtcNow;
+        var previousPoll = utcNow();
         var resumedUntil = DateTimeOffset.MinValue;
         plan.ExtendGrace(previousPoll + WakePlan.Grace);
         while (true)
@@ -67,12 +77,13 @@ internal sealed class OpenBotMonitor
                 power.Set(true);
                 stopSignal.AcknowledgeResume();
                 previousMessage = null;
-                previousPoll = DateTimeOffset.UtcNow;
+                previousPoll = utcNow();
                 continue;
             }
-            var now = DateTimeOffset.UtcNow;
+            var now = utcNow();
             if (now - previousPoll > TimeSpan.FromSeconds(45))
             {
+                power.Renew();
                 resumedUntil = now + WakePlan.Grace;
                 plan.ExtendGrace(resumedUntil);
             }
@@ -86,7 +97,7 @@ internal sealed class OpenBotMonitor
             if (state.Error == null && wakeHealth.ShouldCheck(wakes, now))
             {
                 power.Set(true);
-                wakeHealth.Check(wakes, now, WakeTasks.Apply);
+                wakeHealth.Check(wakes, now, applyWakes);
             }
             hold |= wakeHealth.Error != null;
             power.Set(hold);
@@ -103,7 +114,7 @@ internal sealed class OpenBotMonitor
                 writeLog(message);
                 previousMessage = message;
             }
-            await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+            await delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
         }
     }
 

@@ -1,4 +1,6 @@
-# Orca Power Manager
+# OpenBot Power Manager
+
+Repositório: `openbot-power-manager` (<https://github.com/joaocarlosxsantos/openbot-power-manager>)
 
 Utilitário para Windows que acorda o PC antes de automações agendadas e impede que ele durma enquanto elas estão rodando.
 
@@ -24,7 +26,7 @@ dotnet test
 powershell -ExecutionPolicy Bypass -File .\scripts\tests\Test-OpenBotPowerManagerScripts.ps1
 ```
 
-O executável sai em `src\OrcaPowerManager\bin\Release\net8.0-windows\OrcaPowerManager.exe`. Ele não abre janela; acompanhe o resultado pelos logs.
+O executável de build sai em `src\OrcaPowerManager\bin\Release\net8.0-windows\OrcaPowerManager.exe`. Ele não abre janela; acompanhe o resultado pelos logs.
 
 ## Experimentar sem mudar nada no Windows
 
@@ -36,10 +38,11 @@ O executável sai em `src\OrcaPowerManager\bin\Release\net8.0-windows\OrcaPowerM
 
 ## Instalar o ciclo OpenBot
 
-Compile em `Release` antes. Depois:
+Publique o executável em `%LOCALAPPDATA%\Programs\OpenBotPowerManager` e registre as tarefas apontando para ele:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\Install-OpenBotPowerManager.ps1
+dotnet publish .\src\OrcaPowerManager\OrcaPowerManager.csproj -c Release -o "$env:LOCALAPPDATA\Programs\OpenBotPowerManager"
+powershell -ExecutionPolicy Bypass -File .\scripts\Install-OpenBotPowerManager.ps1 -Executable "$env:LOCALAPPDATA\Programs\OpenBotPowerManager\OrcaPowerManager.exe"
 ```
 
 O instalador cria duas tarefas no Agendador de Tarefas, com o usuário logado e sem privilégio de administrador (`LeastPrivilege`):
@@ -57,7 +60,7 @@ Para remover:
 powershell -ExecutionPolicy Bypass -File .\scripts\Uninstall-OpenBotPowerManager.ps1
 ```
 
-As tarefas apontam para o executável dentro da pasta do repositório. Se você mover ou apagar a pasta, desinstale antes.
+As tarefas apontam para o executável instalado em `%LOCALAPPDATA%\Programs\OpenBotPowerManager\OrcaPowerManager.exe`. Se você mover ou apagar essa pasta, desinstale antes.
 
 ## Modos de linha de comando
 
