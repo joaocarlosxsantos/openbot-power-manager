@@ -43,14 +43,16 @@ internal static class WakeTasks
         XNamespace ns = document.Root!.Name.Namespace;
         var triggers = document.Root.Element(ns + "Triggers")
             ?? throw new InvalidOperationException("Gatilhos ausentes.");
-        if (!triggers.Elements(ns + "TimeTrigger")
-                .Any(t => (string?)t.Attribute("id") == "OpenBotRecovery"))
+        if (!triggers.Elements().Any(t =>
+                (string?)t.Attribute("id") == "OpenBotRecovery" &&
+                (t.Name == ns + "TimeTrigger" || t.Name == ns + "CalendarTrigger")))
             throw new InvalidOperationException("Gatilho de recuperacao ausente.");
 
         var planned = triggers.Elements(ns + "TimeTrigger")
             .Where(t => ((string?)t.Attribute("id"))?.StartsWith("OpenBotDue", StringComparison.Ordinal) == true)
             .ToArray();
-        var boundaries = times.Select(t => t.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)).ToArray();
+        var boundaries = times.Select(t => t.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture))
+            .Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToArray();
         if (planned.Select(t => (string?)t.Element(ns + "StartBoundary")).SequenceEqual(boundaries))
             return null;
 

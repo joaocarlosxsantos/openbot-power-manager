@@ -15,9 +15,8 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
-        Kernel32.TryAttachParentConsole();
-        Console.OutputEncoding = System.Text.Encoding.UTF8;
-        string mode = args.Length == 0 ? "--dry-run" : args[0];
+        ConfigureConsole();
+        string mode = NormalizeMode(args);
         string database = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenBot", "openbot.db");
         int lead = mode == "--plan" ? 3 : 5;
         if (mode is not ("--dry-run" or "--monitor" or "--wake" or "--plan" or "--wake-check"))
@@ -53,7 +52,10 @@ public static class Program
             if (mode is "--plan" or "--wake-check")
                 return await RunLegacyOrcaCycle(mode, TimeSpan.FromMinutes(lead));
 
-            var monitor = new OpenBotMonitor(new OpenBotReader(database), new WakePlan(TimeSpan.FromMinutes(lead)));
+            string gracePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "OrcaPowerManager", "openbot-wake-grace.txt");
+            var monitor = new OpenBotMonitor(new OpenBotReader(database),
+                new WakePlan(TimeSpan.FromMinutes(lead), mode == "--monitor" ? gracePath : null));
             if (mode == "--dry-run")
                 return monitor.DryRun();
 
@@ -80,6 +82,26 @@ public static class Program
             return 1;
         }
     }
+
+    internal static void ConfigureConsole()
+    {
+        Kernel32.TryAttachParentConsole();
+        try
+        {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+        }
+        catch (IOException)
+        {
+            // WinExe sem console anexado (ex: Agendador de Tarefas) nao possui handle de saida valido.
+        }
+    }
+
+    internal static string NormalizeMode(string[] args) => args.Length == 0 ? "--dry-run" : args[0] switch
+    {
+        "plan" => "--plan",
+        "wake-check" => "--wake-check",
+        var mode => mode
+    };
 
     private static async Task<int> RunLegacyOrcaCycle(string mode, TimeSpan lead)
     {
@@ -110,7 +132,7 @@ public static class Program
 
     private static int Usage()
     {
-        Console.Error.WriteLine("Uso: OrcaPowerManager [--dry-run [--db caminho] | --monitor | --wake | --plan [--lead-minutes 1..60] | --wake-check]");
+        Console.Error.WriteLine("Uso: OrcaPowerManager [--dry-run [--db caminho] | --monitor [--lead-minutes 1..60] | --wake | plan [--lead-minutes 1..60] | --plan [--lead-minutes 1..60] | --wake-check]");
         return 2;
     }
 }

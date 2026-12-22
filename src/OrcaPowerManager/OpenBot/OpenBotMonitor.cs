@@ -7,11 +7,24 @@ using System.Threading.Tasks;
 
 namespace OrcaPowerManager.OpenBot;
 
-internal sealed class OpenBotMonitor(OpenBotReader reader, WakePlan plan)
+internal sealed class OpenBotMonitor
 {
+    private readonly OpenBotReader reader;
+    private readonly WakePlan plan;
+    private readonly Func<bool>? syntheticChildWork;
+    private readonly Action<string> writeLog;
     private readonly ChildActivity _children = new();
     private static readonly string LogDirectory =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OrcaPowerManager");
+
+    public OpenBotMonitor(OpenBotReader reader, WakePlan plan, Func<bool>? syntheticChildWork = null,
+        Action<string>? writeLog = null)
+    {
+        this.reader = reader;
+        this.plan = plan;
+        this.syntheticChildWork = syntheticChildWork;
+        this.writeLog = writeLog ?? Log;
+    }
 
     public int DryRun()
     {
@@ -20,27 +33,49 @@ internal sealed class OpenBotMonitor(OpenBotReader reader, WakePlan plan)
         var wakes = plan.FutureWakes(state, now);
         string? childReason = ChildReason(now);
         bool hold = plan.NeedsPower(state, now) || childReason != null;
-        Log($"Dry-run somente leitura: {Describe(state, hold, childReason)}");
-        Log("Dry-run: despertadores UTC = " +
+        writeLog($"Dry-run somente leitura: {Describe(state, hold, childReason)}" +
+            (plan.GraceStateUnknown ? "; estado da carencia desconhecido (falha segura: OCUPADO)" : string.Empty));
+        writeLog("Dry-run: despertadores UTC = " +
             (wakes.Length == 0 ? "nenhum da agenda" : string.Join(", ", wakes.Select(FormatTime))));
         return state.Error != null || (childReason != null && childReason.StartsWith("processos:")) ? 2 : 0;
     }
 
     public async Task Run(CancellationToken cancellationToken)
     {
+        using var stopSignal = new MonitorStopSignal();
         using var power = new PowerRequest();
         power.Set(true);
-        Log("Monitor iniciado.");
+        writeLog("Monitor iniciado.");
         var wakeHealth = new WakeHealth();
         string? previousMessage = null;
         var previousPoll = DateTimeOffset.UtcNow;
         var resumedUntil = DateTimeOffset.MinValue;
+        plan.ExtendGrace(previousPoll + WakePlan.Grace);
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (stopSignal.IsRequested)
+            {
+                stopSignal.AcknowledgeStopRequest();
+                if (stopSignal.WaitForCompleteOrResume())
+                {
+                    power.Set(false);
+                    stopSignal.AcknowledgeShutdownComplete();
+                    writeLog("Desinstalacao confirmada; protecao de energia liberada.");
+                    return;
+                }
+                power.Set(true);
+                stopSignal.AcknowledgeResume();
+                previousMessage = null;
+                previousPoll = DateTimeOffset.UtcNow;
+                continue;
+            }
             var now = DateTimeOffset.UtcNow;
             if (now - previousPoll > TimeSpan.FromSeconds(45))
+            {
                 resumedUntil = now + WakePlan.Grace;
+                plan.ExtendGrace(resumedUntil);
+            }
             previousPoll = now;
 
             var state = reader.Read();
@@ -57,13 +92,15 @@ internal sealed class OpenBotMonitor(OpenBotReader reader, WakePlan plan)
             power.Set(hold);
 
             string message = Describe(state, hold, childReason);
+            if (plan.GraceStateUnknown)
+                message += "; estado da carencia desconhecido (falha segura: OCUPADO)";
             if (wakeHealth.Error != null)
                 message += $"; agendador: {wakeHealth.Error}";
             if (now < resumedUntil)
                 message += "; carencia de retomada";
             if (message != previousMessage)
             {
-                Log(message);
+                writeLog(message);
                 previousMessage = message;
             }
             await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
@@ -74,7 +111,8 @@ internal sealed class OpenBotMonitor(OpenBotReader reader, WakePlan plan)
     {
         try
         {
-            return _children.HasWork(now) ? "atividade em descendentes" : null;
+            bool active = syntheticChildWork?.Invoke() ?? _children.HasWork(now);
+            return active ? (syntheticChildWork is null ? "atividade em descendentes" : "atividade sintética") : null;
         }
         catch (Exception error)
         {
@@ -95,7 +133,12 @@ internal sealed class OpenBotMonitor(OpenBotReader reader, WakePlan plan)
     internal static void Log(string message)
     {
         string line = $"[{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}] {message}";
-        Console.WriteLine(line);
+        try
+        {
+            Console.WriteLine(line);
+        }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
         BestEffortLog.TryAppend(Path.Combine(LogDirectory, "openbot-power.log"), line);
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Xml.Linq;
+using OrcaPowerManager;
 using OrcaPowerManager.OpenBot;
 using Xunit;
 
@@ -9,6 +10,15 @@ namespace OrcaPowerManager.Tests;
 
 public sealed class OpenBotCycleTests
 {
+    [Theory]
+    [InlineData("plan", "--plan")]
+    [InlineData("wake-check", "--wake-check")]
+    [InlineData("--plan", "--plan")]
+    [InlineData("--monitor", "--monitor")]
+    [InlineData("--wake", "--wake")]
+    public void Cli_NormalizesLegacyPlanAndOpenBotModes(string argument, string expected) =>
+        Assert.Equal(expected, Program.NormalizeMode(new[] { argument }));
+
     [Fact]
     public void Reader_RecognizesBusyAndFutureRoutineUsingSyntheticDatabase()
     {
@@ -66,6 +76,19 @@ public sealed class OpenBotCycleTests
     }
 
     [Fact]
+    public void DryRun_UsesSyntheticActivityAndCapturesLogsWithoutHostAccess()
+    {
+        using var database = SyntheticDatabase.Create();
+        var messages = new System.Collections.Generic.List<string>();
+        var monitor = new OpenBotMonitor(new OpenBotReader(database.Path),
+            new WakePlan(TimeSpan.FromMinutes(5)), syntheticChildWork: () => false, writeLog: messages.Add);
+
+        Assert.Equal(0, monitor.DryRun());
+        Assert.Contains(messages, message => message.Contains("OCIOSO", StringComparison.Ordinal));
+        Assert.DoesNotContain(messages, message => message.Contains("OCUPADO", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void LogFileLockDoesNotCrashAndNextAppendCanRecover()
     {
         string path = Path.Combine(Path.GetTempPath(), $"openbot-log-{Guid.NewGuid():N}.log");
@@ -107,6 +130,103 @@ public sealed class OpenBotCycleTests
     }
 
     [Fact]
+    public void WakePlan_RetriesTransientGracePersistenceFailure()
+    {
+        string blocker = Path.Combine(Path.GetTempPath(), $"wake-grace-blocker-{Guid.NewGuid():N}");
+        string path = Path.Combine(blocker, "state.txt");
+        try
+        {
+            File.WriteAllText(blocker, "blocks directory creation");
+            var now = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+            var due = new OpenBotState(false, null, [now], []);
+            var plan = new WakePlan(TimeSpan.FromMinutes(5), path);
+            Assert.True(plan.NeedsPower(due, now));
+            Assert.True(plan.GraceStateUnknown);
+
+            File.Delete(blocker);
+            Directory.CreateDirectory(blocker);
+            Assert.True(plan.NeedsPower(new OpenBotState(false, null, [], []), now.AddSeconds(1)));
+            Assert.False(plan.GraceStateUnknown);
+            Assert.True(File.Exists(path));
+            Assert.False(plan.NeedsPower(new OpenBotState(false, null, [], []), now.AddMinutes(5)));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+            if (Directory.Exists(blocker)) Directory.Delete(blocker, true);
+            if (File.Exists(blocker)) File.Delete(blocker);
+        }
+    }
+
+    [Fact]
+    public void WakePlan_DeduplicatesWakeTimesAfterSecondPrecisionTruncation()
+    {
+        var now = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+        var state = new OpenBotState(false, null,
+            [now.AddHours(1).AddMilliseconds(100), now.AddHours(1).AddMilliseconds(900)], []);
+
+        var wakes = new WakePlan(TimeSpan.FromMinutes(5)).FutureWakes(state, now);
+
+        Assert.Single(wakes);
+        Assert.Equal(0, wakes[0].Millisecond);
+    }
+
+    [Fact]
+    public void WakePlan_PersistsGraceAcrossRestartAndFailsClosedOnCorruptState()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"wake-grace-{Guid.NewGuid():N}.txt");
+        try
+        {
+            var now = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+            var due = new OpenBotState(false, null, [now], []);
+            var first = new WakePlan(TimeSpan.FromMinutes(5), path);
+            Assert.True(first.NeedsPower(due, now));
+
+            var restarted = new WakePlan(TimeSpan.FromMinutes(5), path);
+            Assert.True(restarted.NeedsPower(new OpenBotState(false, null, [], []), now.AddMinutes(2)));
+            Assert.False(restarted.NeedsPower(new OpenBotState(false, null, [], []), now.AddMinutes(5)));
+
+            File.WriteAllText(path, "invalid timestamp");
+            var corrupt = new WakePlan(TimeSpan.FromMinutes(5), path);
+            Assert.True(corrupt.NeedsPower(new OpenBotState(false, null, [], []), now.AddDays(1)));
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task MonitorStopSignal_ReceivesAcknowledgementUsingOnlySyntheticEvents()
+    {
+        string suffix = Guid.NewGuid().ToString("N");
+        string requestName = $"Local\\OrcaTestStop_{suffix}";
+        string ackName = $"Local\\OrcaTestStopped_{suffix}";
+        string resumeName = $"Local\\OrcaTestResume_{suffix}";
+        string resumedName = $"Local\\OrcaTestResumed_{suffix}";
+        string completeName = $"Local\\OrcaTestComplete_{suffix}";
+        string shutdownName = $"Local\\OrcaTestShutdown_{suffix}";
+        using var complete = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, completeName);
+        using var shutdownComplete = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.ManualReset, shutdownName);
+        using var monitor = new MonitorStopSignal(requestName, ackName, resumeName, resumedName, completeName, shutdownName);
+        var worker = System.Threading.Tasks.Task.Run(() =>
+        {
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (!monitor.IsRequested) { System.Threading.Thread.Sleep(10); continue; }
+                monitor.AcknowledgeStopRequest();
+                if (!monitor.WaitForCompleteOrResume()) return false;
+                monitor.AcknowledgeShutdownComplete();
+                return true;
+            }
+            return false;
+        });
+
+        Assert.True(MonitorStopSignal.RequestStop(requestName, ackName, TimeSpan.FromSeconds(3)));
+        complete.Set();
+        Assert.True(await worker);
+        Assert.True(shutdownComplete.WaitOne(TimeSpan.FromSeconds(3)));
+    }
+
+    [Fact]
     public void WakeTasks_AcceptsInstallerTimeRecoveryTriggerAndAddsDueTimeTrigger()
     {
         const string installerXml = """
@@ -128,6 +248,55 @@ public sealed class OpenBotCycleTests
         Assert.NotNull(document.Root!.Element(ns + "Triggers")!.Elements(ns + "TimeTrigger")
             .SingleOrDefault(trigger => (string?)trigger.Attribute("id") == "OpenBotDue1"));
         Assert.Empty(document.Root!.Element(ns + "Triggers")!.Elements(ns + "CalendarTrigger"));
+    }
+
+    [Fact]
+    public void WakeTasks_AcceptsLegacyCalendarRecoveryAndKeepsDueTriggerAsTimeTrigger()
+    {
+        const string legacyXml = """
+            <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo><Description>OpenBot power manager v1</Description></RegistrationInfo>
+              <Triggers><CalendarTrigger id="OpenBotRecovery"><StartBoundary>2030-01-01T00:15:00Z</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>
+            </Task>
+            """;
+        var due = new DateTimeOffset(2030, 1, 2, 10, 0, 0, TimeSpan.Zero);
+        var updated = XDocument.Parse(WakeTasks.UpdatedXml(legacyXml, [due])!);
+        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+        Assert.NotNull(updated.Root!.Element(ns + "Triggers")!.Element(ns + "CalendarTrigger"));
+        Assert.NotNull(updated.Root!.Element(ns + "Triggers")!.Element(ns + "TimeTrigger"));
+    }
+
+    [Fact]
+    public void Executable_RunsWithoutConsoleAndReturnsZeroForDryRun()
+    {
+        using var database = SyntheticDatabase.Create();
+        string exe = Path.Combine(AppContext.BaseDirectory, "OrcaPowerManager.exe");
+        Assert.True(File.Exists(exe), $"Missing executable: {exe}");
+
+        string scriptPath = Path.Combine(Path.GetTempPath(), $"openbot-noconsole-{Guid.NewGuid():N}.vbs");
+        try
+        {
+            string escapedExe = exe.Replace("\"", "\"\"");
+            string escapedDb = database.Path.Replace("\"", "\"\"");
+            File.WriteAllText(scriptPath,
+                $"Dim sh: Set sh = CreateObject(\"WScript.Shell\")\r\n" +
+                $"WScript.Quit sh.Run(\"\"\"{escapedExe}\"\" --dry-run --db \"\"{escapedDb}\"\"\", 0, True)\r\n");
+
+            using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "wscript.exe",
+                Arguments = $"//B //Nologo \"{scriptPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            Assert.NotNull(process);
+            Assert.True(process!.WaitForExit(15000));
+            Assert.Equal(0, process.ExitCode);
+        }
+        finally
+        {
+            if (File.Exists(scriptPath)) File.Delete(scriptPath);
+        }
     }
 
     private sealed class SyntheticDatabase : IDisposable
