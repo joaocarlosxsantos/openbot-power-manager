@@ -408,6 +408,53 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
+    public async Task OpenBotRecoveryTrigger_Disabled_ClearsRecoveryAndRequiresThirtyMinutes()
+    {
+        using var sim = new Sim
+        {
+            Recovery = new RecoverySchedule(At("10:55:00"), TimeSpan.FromHours(24), At("10:55:00").AddDays(3650))
+        };
+        bool woke = false;
+
+        await sim.RunUntil("11:30:00", s =>
+        {
+            if (s.Now == At("10:10:00")) s.Recovery = null;
+            if (!woke && s.Hibernations.Count == 1) { woke = true; s.Now = At("10:54:45"); }
+        });
+
+        Assert.Equal(2, sim.Hibernations.Count);
+        AssertBetween(sim.Hibernations[1], "11:24:30", "11:25:30");
+    }
+
+    [Fact]
+    public async Task OpenBotRecoveryTrigger_TransientWakeError_PreservesPreviousRecovery()
+    {
+        using var sim = new Sim
+        {
+            Recovery = new RecoverySchedule(At("10:55:00"), TimeSpan.FromHours(24), At("10:55:00").AddDays(3650))
+        };
+        bool woke = false;
+
+        await sim.RunUntil("11:05:00", s =>
+        {
+            if (s.Now == At("10:10:00"))
+            {
+                s.FailWakes = true;
+                s.Recovery = null;
+            }
+            if (!woke && s.Hibernations.Count == 1)
+            {
+                woke = true;
+                s.FailWakes = false;
+                s.Now = At("10:54:45");
+            }
+        });
+
+        Assert.Equal(2, sim.Hibernations.Count);
+        AssertBetween(sim.Hibernations[1], "10:59:40", "11:00:30");
+    }
+
+    [Fact]
     public async Task ConfirmHibernation_UpdatesWakes_ForRoutineAddedBeforeConfirmation()
     {
         using var sim = new Sim();
@@ -473,7 +520,7 @@ public sealed class IdleHibernationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task HibernateFailure_WhenArmed_DoesNotRenewAndKeepsPowerProtection(bool throwOnHibernate)
+    public async Task HibernateFailure_WhenArmed_DoesNotRenew_DisarmsAndReleasesPowerProtection(bool throwOnHibernate)
     {
         using var sim = new Sim
         {
@@ -482,7 +529,8 @@ public sealed class IdleHibernationTests
         };
         int handlesBeforeFailure = 0;
         int handlesAfterFailure = 0;
-        bool heldAfterFailure = false;
+        bool heldAfterFailure = true;
+        bool heldLater = true;
 
         await sim.RunUntil("10:45:00", s =>
         {
@@ -494,11 +542,14 @@ public sealed class IdleHibernationTests
                 handlesAfterFailure = s.PowerHandleCount;
                 heldAfterFailure = s.Held;
             }
+            if (s.Now == At("10:40:00")) heldLater = s.Held;
         });
 
         Assert.Single(sim.Hibernations);
         Assert.Equal(handlesBeforeFailure, handlesAfterFailure); // Renew NAO foi chamado na falha
-        Assert.True(heldAfterFailure); // protecao NAO foi solta na hora
+        Assert.False(heldAfterFailure); // protecao liberada imediatamente na falha
+        Assert.False(heldLater); // _armed desarmado: nao volta a segurar energia depois
+        Assert.Contains(sim.Log, line => line.Contains("Falha ao hibernar."));
     }
 
     [Fact]
@@ -594,6 +645,26 @@ public sealed class IdleHibernationTests
         Assert.False(heldWithDisplay);
         Assert.Empty(sim.Hibernations);
         Assert.Contains(sim.Log, line => line.Contains("tela mantida ligada"));
+    }
+
+    [Theory]
+    [InlineData("10:35:00", "11:04:00", "11:05:30")] // video/reuniao > 30 min
+    [InlineData("10:25:00", "10:54:00", "10:55:30")] // video/reuniao < 30 min
+    public async Task DisplayRequiredEnds_IdleCountsFromEndOfDisplayRequest(
+        string displayEndsAt, string expectedMin, string expectedMax)
+    {
+        using var sim = new Sim
+        {
+            LastInput = At("10:00:00"),
+            Display = DisplayState.Required
+        };
+
+        await sim.RunUntil("11:10:00", s =>
+        {
+            if (s.Now == At(displayEndsAt)) s.Display = DisplayState.Inactive;
+        });
+
+        AssertBetween(Assert.Single(sim.Hibernations), expectedMin, expectedMax);
     }
 
     [Fact]

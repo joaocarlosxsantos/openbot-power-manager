@@ -131,12 +131,15 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
             _armed = false;
 
         bool? protectedRunning = _armed ? hooks.ProtectedRunning() : null;
-        (DisplayState State, string? Detail)? display = _armed ? hooks.DisplayRequired() : null;
+        var display = hooks.DisplayRequired();
+        if (display.State == DisplayState.Required)
+            _since = now;
         bool hold = _orca != OrcaActivity.Idle ||
-            (_armed && protectedRunning != true && display?.State != DisplayState.Required);
+            (_armed && protectedRunning != true && display.State != DisplayState.Required);
         Note = _orca == OrcaActivity.Unknown ? $"Orca: consulta falhou ({_detail})"
             : _orca == OrcaActivity.Working ? "Orca: agente trabalhando"
-            : display?.State == DisplayState.Unknown ? $"estado da tela: consulta falhou ({display.Value.Detail})"
+            : display.State == DisplayState.Required ? "tela mantida ligada por outro aplicativo"
+            : display.State == DisplayState.Unknown ? $"estado da tela: consulta falhou ({display.Detail})"
             : null;
 
         var effectiveInput = hasPostResumeInput ? lastInput : DateTimeOffset.MinValue;
@@ -153,12 +156,11 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
             return hold;
         }
 
-        display ??= hooks.DisplayRequired();
-        if (display.Value.State != DisplayState.Inactive)
+        if (display.State != DisplayState.Inactive)
         {
-            Note = display.Value.State == DisplayState.Required
+            Note = display.State == DisplayState.Required
                 ? "hibernacao bloqueada: tela mantida ligada por outro aplicativo"
-                : $"hibernacao bloqueada: falha ao consultar estado da tela ({display.Value.Detail})";
+                : $"hibernacao bloqueada: falha ao consultar estado da tela ({display.Detail})";
             return hold;
         }
 
@@ -172,38 +174,40 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
         var recheckIdle = hooks.InputIdle();
         bool newInput = now - recheckIdle > _resumeGraceUntil && recheckIdle < idle;
         if (_orca != OrcaActivity.Idle || newInput || protectedRunning.Value ||
-            display.Value.State != DisplayState.Inactive || !await confirm().ConfigureAwait(false))
+            display.State != DisplayState.Inactive || !await confirm().ConfigureAwait(false))
         {
             if (newInput)
             {
                 _timerWake = false;
                 _armed = false;
             }
+            if (display.State == DisplayState.Required)
+                _since = now;
             if (_orca == OrcaActivity.Unknown)
                 Note = $"Orca: consulta falhou ({_detail})";
             else if (_orca == OrcaActivity.Working)
                 Note = "Orca: agente trabalhando";
             else if (protectedRunning.Value)
                 Note = "hibernacao bloqueada: jogo ou processo protegido em execucao";
-            else if (display.Value.State == DisplayState.Required)
+            else if (display.State == DisplayState.Required)
                 Note = "hibernacao bloqueada: tela mantida ligada por outro aplicativo";
-            else if (display.Value.State == DisplayState.Unknown)
-                Note = $"hibernacao bloqueada: falha ao consultar estado da tela ({display.Value.Detail})";
+            else if (display.State == DisplayState.Unknown)
+                Note = $"hibernacao bloqueada: falha ao consultar estado da tela ({display.Detail})";
             _nextAttempt = now + OrcaInterval;
             if (newInput)
                 return _orca != OrcaActivity.Idle;
-            if (protectedRunning.Value || display.Value.State == DisplayState.Required)
+            if (protectedRunning.Value || display.State == DisplayState.Required)
                 return _orca != OrcaActivity.Idle;
-            return display.Value.State == DisplayState.Unknown ? hold : true;
+            return display.State == DisplayState.Unknown ? hold : true;
         }
 
         var (succeeded, renewed) = hibernate();
         Note = succeeded ? null : "falha ao hibernar";
         _timerWake = false;
+        _armed = false;
         _nextPoll = DateTimeOffset.MinValue;
         if (!succeeded)
-            return hold;
-        _armed = false;
+            return false;
         return renewed ? true : hold;
     }
 

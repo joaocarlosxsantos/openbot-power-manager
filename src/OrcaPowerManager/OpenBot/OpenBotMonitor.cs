@@ -108,8 +108,8 @@ internal sealed class OpenBotMonitor
             {
                 power.Set(true);
                 wakeHealth.Check(wakes, now, applyWakes);
-                if (hibernation != null && wakeHealth.Error == null && getRecovery?.Invoke() is RecoverySchedule recovery)
-                    hibernation.Recovery = recovery;
+                if (hibernation != null && wakeHealth.Error == null && getRecovery != null)
+                    hibernation.Recovery = getRecovery();
             }
             hold |= wakeHealth.Error != null;
             if (hibernation != null)
@@ -157,8 +157,8 @@ internal sealed class OpenBotMonitor
             return false;
         var wakes = plan.FutureWakes(state, now);
         wakeHealth.Check(wakes, now, applyWakes);
-        if (wakeHealth.Error == null && getRecovery?.Invoke() is RecoverySchedule recovery)
-            hibernation.Recovery = recovery;
+        if (wakeHealth.Error == null && getRecovery != null)
+            hibernation.Recovery = getRecovery();
         if (wakeHealth.Error == null || wakes.Length == 0)
         {
             hibernation.Wakes = wakes;
