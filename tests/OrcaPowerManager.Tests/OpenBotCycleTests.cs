@@ -171,6 +171,116 @@ public sealed class OpenBotCycleTests
         Assert.Equal(0, wakes[0].Millisecond);
     }
 
+    [Theory]
+    [InlineData(15)]
+    [InlineData(20)]
+    [InlineData(60)]
+    public void WakePlan_ClosesSubSecondGapBetweenNeedsPowerAndFutureWakes(int leadMinutes)
+    {
+        var now = DateTimeOffset.Parse("2030-01-01T10:00:00.500Z").ToUniversalTime();
+        var plan = new WakePlan(TimeSpan.FromMinutes(leadMinutes));
+        var dueInGap = now.AddMinutes(leadMinutes).AddMilliseconds(300);
+        var state = new OpenBotState(false, null, [dueInGap], []);
+
+        var wakes = plan.FutureWakes(state, now);
+        bool needsPower = plan.NeedsPower(state, now);
+
+        Assert.Empty(wakes);
+        Assert.True(needsPower);
+
+        var dueAfterGap = now.AddMinutes(leadMinutes).AddMilliseconds(600);
+        var nextState = new OpenBotState(false, null, [dueAfterGap], []);
+        Assert.Single(new WakePlan(TimeSpan.FromMinutes(leadMinutes)).FutureWakes(nextState, now));
+    }
+
+    [Fact]
+    public void WakeTasks_ParseRecoverySchedule_SupportsTimeCalendarAndDisabledTriggers()
+    {
+        const string timeXml = """
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo><Description>OpenBot power manager v1</Description></RegistrationInfo>
+              <Triggers><TimeTrigger id="OpenBotRecovery"><Repetition><Interval>PT24H</Interval><Duration>P3650D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>2030-01-01T00:15:00Z</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
+            </Task>
+            """;
+        var timeSchedule = WakeTasks.ParseRecoverySchedule(timeXml);
+        Assert.NotNull(timeSchedule);
+        Assert.Equal(TimeSpan.FromHours(24), timeSchedule!.Interval);
+        Assert.True(timeSchedule.Matches(
+            DateTimeOffset.Parse("2030-01-01T22:00:00Z"),
+            DateTimeOffset.Parse("2030-01-02T00:14:40Z"),
+            TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(3)));
+        Assert.False(timeSchedule.Matches(
+            DateTimeOffset.Parse("2030-01-01T22:00:00Z"),
+            DateTimeOffset.Parse("2030-01-02T00:20:00Z"),
+            TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(3)));
+
+        const string calendarXml = """
+            <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo><Description>OpenBot power manager v1</Description></RegistrationInfo>
+              <Triggers><CalendarTrigger id="OpenBotRecovery"><StartBoundary>2030-01-01T00:15:00Z</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>2</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>
+            </Task>
+            """;
+        var calSchedule = WakeTasks.ParseRecoverySchedule(calendarXml);
+        Assert.NotNull(calSchedule);
+        Assert.Equal(TimeSpan.FromDays(2), calSchedule!.Interval);
+        Assert.True(calSchedule.Matches(
+            DateTimeOffset.Parse("2030-01-02T22:00:00Z"),
+            DateTimeOffset.Parse("2030-01-03T00:15:20Z"),
+            TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(3)));
+
+        const string disabledXml = """
+            <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo><Description>OpenBot power manager v1</Description></RegistrationInfo>
+              <Triggers><TimeTrigger id="OpenBotRecovery"><StartBoundary>2030-01-01T00:15:00Z</StartBoundary><Enabled>false</Enabled></TimeTrigger></Triggers>
+            </Task>
+            """;
+        Assert.Null(WakeTasks.ParseRecoverySchedule(disabledXml));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Monitor_FiveSecondDelay_WakesImmediatelyOnStopSignal()
+    {
+        using var database = SyntheticDatabase.Create();
+        string suffix = Guid.NewGuid().ToString("N");
+        string requestName = $"Local\\OrcaTestFastStop_{suffix}";
+        string ackName = $"Local\\OrcaTestFastStopped_{suffix}";
+        string resumeName = $"Local\\OrcaTestFastResume_{suffix}";
+        string resumedName = $"Local\\OrcaTestFastResumed_{suffix}";
+        string completeName = $"Local\\OrcaTestFastComplete_{suffix}";
+        string shutdownName = $"Local\\OrcaTestFastShutdown_{suffix}";
+        using var complete = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, completeName);
+        using var shutdownComplete = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.ManualReset, shutdownName);
+
+        nint handle = 300;
+        using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var monitor = new OpenBotMonitor(new OpenBotReader(database.Path), new WakePlan(TimeSpan.FromMinutes(5)),
+            syntheticChildWork: () => false, writeLog: _ => { });
+
+        var runTask = monitor.Run(
+            cts.Token,
+            () => new MonitorStopSignal(requestName, ackName, resumeName, resumedName, completeName, shutdownName),
+            () => new PowerRequest(
+                () => new Microsoft.Win32.SafeHandles.SafeFileHandle(++handle, ownsHandle: false),
+                (_, _) => true,
+                (_, _) => true),
+            () => DateTimeOffset.UtcNow,
+            delay: null,
+            applyWakes: _ => { });
+
+        // Espera o monitor entrar no delay de 5 s.
+        await System.Threading.Tasks.Task.Delay(150);
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.True(MonitorStopSignal.RequestStop(requestName, ackName, TimeSpan.FromSeconds(2)));
+        stopwatch.Stop();
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2),
+            $"Stop signal waited {stopwatch.Elapsed.TotalMilliseconds:F0} ms instead of waking the 5s delay.");
+
+        complete.Set();
+        await runTask;
+        Assert.True(shutdownComplete.WaitOne(TimeSpan.FromSeconds(2)));
+    }
+
     [Fact]
     public void WakePlan_PersistsGraceAcrossRestartAndFailsClosedOnCorruptState()
     {
@@ -407,7 +517,7 @@ public sealed class OpenBotCycleTests
         }
     }
 
-    private sealed class SyntheticDatabase : IDisposable
+    internal sealed class SyntheticDatabase : IDisposable
     {
         public string Path { get; }
         private readonly Sqlite _database;

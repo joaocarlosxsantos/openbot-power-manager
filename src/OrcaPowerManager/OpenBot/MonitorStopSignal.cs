@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace OrcaPowerManager.OpenBot;
 
@@ -18,6 +19,7 @@ internal sealed class MonitorStopSignal : IDisposable
     private readonly EventWaitHandle _resumed;
     private readonly EventWaitHandle _complete;
     private readonly EventWaitHandle _shutdownComplete;
+    private int _stopPending;
 
     public MonitorStopSignal(string requestName = RequestName, string acknowledgedName = AcknowledgedName,
         string resumeName = ResumeName, string resumedName = ResumedName, string completeName = CompleteName,
@@ -34,7 +36,42 @@ internal sealed class MonitorStopSignal : IDisposable
         _shutdownComplete.Reset();
     }
 
-    public bool IsRequested => _request.WaitOne(0);
+    public bool IsRequested => Interlocked.Exchange(ref _stopPending, 0) == 1 || _request.WaitOne(0);
+
+    public async Task WaitForStopAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Volatile.Read(ref _stopPending) == 1)
+            return;
+        if (_request.WaitOne(0))
+        {
+            Volatile.Write(ref _stopPending, 1);
+            return;
+        }
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registration = ThreadPool.RegisterWaitForSingleObject(
+            _request,
+            (_, timedOut) =>
+            {
+                if (!timedOut)
+                    Volatile.Write(ref _stopPending, 1);
+                tcs.TrySetResult();
+            },
+            null,
+            timeout,
+            executeOnlyOnce: true);
+
+        try
+        {
+            using var cancel = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+            await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            registration.Unregister(null);
+        }
+    }
 
     public void AcknowledgeStopRequest() => _acknowledged.Set();
 
