@@ -267,6 +267,114 @@ public sealed class OpenBotCycleTests
     }
 
     [Fact]
+    public async System.Threading.Tasks.Task Monitor_RenewsPowerRequestOnResumeWhenAlreadyHeldWithoutClearingOldHandle()
+    {
+        using var database = SyntheticDatabase.Create();
+        var handles = new System.Collections.Generic.List<Microsoft.Win32.SafeHandles.SafeFileHandle>();
+        var setCalls = new System.Collections.Generic.List<(nint Handle, bool PreviousClosedDuringSet)>();
+        var clearCalls = new System.Collections.Generic.List<nint>();
+        nint nextHandleId = 100;
+
+        PowerRequest CreatePowerRequest() => new(
+            create: () =>
+            {
+                var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(++nextHandleId, ownsHandle: false);
+                handles.Add(handle);
+                return handle;
+            },
+            set: (handle, _) =>
+            {
+                bool previousClosed = handles.Count > 1 && handles[0].IsClosed;
+                setCalls.Add((handle.DangerousGetHandle(), previousClosed));
+                return true;
+            },
+            clear: (handle, _) =>
+            {
+                clearCalls.Add(handle.DangerousGetHandle());
+                return true;
+            });
+
+        string suffix = Guid.NewGuid().ToString("N");
+        MonitorStopSignal CreateStopSignal() => new(
+            $"Local\\OrcaTestResumeStop_{suffix}",
+            $"Local\\OrcaTestResumeStopped_{suffix}",
+            $"Local\\OrcaTestResumeResume_{suffix}",
+            $"Local\\OrcaTestResumeResumed_{suffix}",
+            $"Local\\OrcaTestResumeComplete_{suffix}",
+            $"Local\\OrcaTestResumeShutdown_{suffix}");
+
+        var now = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+        int delays = 0;
+        using var cts = new System.Threading.CancellationTokenSource();
+        var monitor = new OpenBotMonitor(
+            new OpenBotReader(database.Path),
+            new WakePlan(TimeSpan.FromMinutes(5)),
+            syntheticChildWork: () => false,
+            writeLog: _ => { });
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => monitor.Run(
+            cts.Token,
+            CreateStopSignal,
+            CreatePowerRequest,
+            utcNow: () => now,
+            delay: (_, token) =>
+            {
+                delays++;
+                if (delays == 1)
+                    now = now.AddMinutes(10); // Simula suspensao S3 (> 45 s) enquanto OCUPADO
+                else
+                    cts.Cancel();
+                return System.Threading.Tasks.Task.CompletedTask;
+            },
+            applyWakes: _ => { }));
+
+        Assert.Equal(2, handles.Count);
+        Assert.Equal(2, setCalls.Count);
+        Assert.Equal(handles[0].DangerousGetHandle(), setCalls[0].Handle);
+        Assert.Equal(handles[1].DangerousGetHandle(), setCalls[1].Handle);
+        Assert.False(setCalls[1].PreviousClosedDuringSet);
+        Assert.True(handles[0].IsClosed);
+        Assert.Empty(clearCalls);
+    }
+
+    [Fact]
+    public void PowerRequest_RenewClearsNewHandleOnReleaseAndKeepsOldHandleIfSetFails()
+    {
+        var handles = new System.Collections.Generic.List<Microsoft.Win32.SafeHandles.SafeFileHandle>();
+        var cleared = new System.Collections.Generic.List<nint>();
+        nint nextId = 200;
+        bool failNextSet = false;
+
+        using var request = new PowerRequest(
+            create: () =>
+            {
+                var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(++nextId, ownsHandle: false);
+                handles.Add(handle);
+                return handle;
+            },
+            set: (_, _) => !failNextSet,
+            clear: (handle, _) =>
+            {
+                cleared.Add(handle.DangerousGetHandle());
+                return true;
+            });
+
+        request.Set(true);
+        failNextSet = true;
+        Assert.Throws<System.ComponentModel.Win32Exception>(() => request.Renew());
+        Assert.False(handles[0].IsClosed);
+        Assert.True(handles[1].IsClosed);
+
+        failNextSet = false;
+        request.Renew();
+        Assert.True(handles[0].IsClosed);
+        Assert.False(handles[2].IsClosed);
+
+        request.Set(false);
+        Assert.Equal([handles[2].DangerousGetHandle()], cleared);
+    }
+
+    [Fact]
     public void Executable_RunsWithoutConsoleAndReturnsZeroForDryRun()
     {
         using var database = SyntheticDatabase.Create();
