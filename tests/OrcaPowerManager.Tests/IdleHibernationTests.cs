@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using OrcaPowerManager.OpenBot;
+using OrcaPowerManager.Services;
 using Xunit;
 
 namespace OrcaPowerManager.Tests;
@@ -254,6 +255,18 @@ public sealed class IdleHibernationTests
         Assert.False(sim.Held);
         Assert.Contains(sim.Log, line => line.Contains("processo protegido"));
     }
+
+    [Theory]
+    [InlineData("VALORANT-Win64-Shipping", true)]
+    [InlineData("League of Legends", true)]
+    [InlineData("cs2", true)]
+    [InlineData("dota2", true)]
+    [InlineData("FortniteClient-Win64-Shipping", true)]
+    [InlineData("RiotClientServices", false)]
+    [InlineData("LeagueClient", false)]
+    [InlineData("steam", false)]
+    public void OnlyGameProcesses_BlockHibernation(string process, bool blocks) =>
+        Assert.Equal(blocks, UserActivityMonitor.IsGameProcess(process));
 
     private const string Running = """{"ok":true,"result":{"app":{"running":true},"runtime":{"reachable":true}}}""";
 

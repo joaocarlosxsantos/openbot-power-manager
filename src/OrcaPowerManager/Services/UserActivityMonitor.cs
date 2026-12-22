@@ -1,23 +1,24 @@
 using System;
 using System.Diagnostics;
 using System.Linq;
-using System.ServiceProcess;
 using OrcaPowerManager.Interop;
 
 namespace OrcaPowerManager.Services;
 
 public class UserActivityMonitor : IUserActivityMonitor
 {
-    private static readonly string[] ProtectedProcessNames =
+    // Só jogos: launchers e serviços (Riot Client, Steam, vgc) ficam em segundo plano e não bloqueiam.
+    private static readonly string[] GameProcessNames =
     {
         "VALORANT-Win64-Shipping",
-        "RiotClientServices",
-        "LeagueClient",
+        "League of Legends",
         "cs2",
         "dota2",
-        "steam",
         "FortniteClient-Win64-Shipping"
     };
+
+    internal static bool IsGameProcess(string processName) =>
+        GameProcessNames.Contains(processName, StringComparer.OrdinalIgnoreCase);
 
     public TimeSpan GetIdleDuration()
     {
@@ -31,13 +32,12 @@ public class UserActivityMonitor : IUserActivityMonitor
 
     public bool IsGameOrProtectedProcessRunning()
     {
-        // 1. Verificar processos por nome
         var processes = Process.GetProcesses();
         foreach (var p in processes)
         {
             try
             {
-                if (ProtectedProcessNames.Any(name => string.Equals(p.ProcessName, name, StringComparison.OrdinalIgnoreCase)))
+                if (IsGameProcess(p.ProcessName))
                 {
                     return true;
                 }
@@ -46,20 +46,6 @@ public class UserActivityMonitor : IUserActivityMonitor
             {
                 // Processos com acesso negado são ignorados
             }
-        }
-
-        // 2. Verificar serviço Vanguard (vgc)
-        try
-        {
-            using var vgc = new ServiceController("vgc");
-            if (vgc.Status == ServiceControllerStatus.Running)
-            {
-                return true;
-            }
-        }
-        catch
-        {
-            // Se o serviço não estiver instalado ou não puder ser consultado, segue normal
         }
 
         return false;

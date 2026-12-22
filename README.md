@@ -17,7 +17,7 @@ Só quando **todas** as condições são verdadeiras:
 
 1. Nenhuma rotina do OpenBot em execução e nenhuma prevista nos próximos 15 minutos.
 2. Nenhum agente do Orca trabalhando. Sessão aberta e parada não conta.
-3. Nenhum jogo ou processo protegido em execução (VALORANT, Riot Client, League of Legends, CS2, Dota 2, Fortnite, Steam e o serviço `vgc`). Um cliente que fica em segundo plano, como o Riot Client, também impede.
+3. Nenhum jogo em execução (VALORANT, a partida do League of Legends, CS2, Dota 2 e Fortnite). Launchers e serviços em segundo plano (Riot Client, cliente do League, Steam, `vgc`) não impedem.
 4. Ociosidade de pelo menos X, contada a partir do mais recente entre: último input do usuário, retomada do PC (ou início do monitor), fim da última rotina e fim do último agente trabalhando.
 5. Se há rotina futura, a tarefa que acorda o PC foi reagendada com sucesso imediatamente antes.
 
