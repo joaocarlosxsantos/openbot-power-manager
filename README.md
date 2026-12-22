@@ -9,7 +9,30 @@ Funciona com dois agendadores:
 - **OpenBot** (ciclo atual): um monitor lê o banco do OpenBot em modo somente leitura, segura o PC acordado enquanto há trabalho e programa os próximos despertares.
 - **Orca** (ciclo legado): consulta as automações pelo CLI do Orca e agenda o próximo despertar no Agendador de Tarefas.
 
-A hibernação por inatividade continua por conta das opções de energia do próprio Windows.
+O monitor do OpenBot também hiberna o PC (S4, `shutdown /h`, sem desativar despertadores) pela regra abaixo.
+
+## Quando o monitor hiberna
+
+Só quando **todas** as condições são verdadeiras:
+
+1. Nenhuma rotina do OpenBot em execução e nenhuma prevista nos próximos 15 minutos.
+2. Nenhum agente do Orca trabalhando. Sessão aberta e parada não conta.
+3. Nenhum jogo ou processo protegido em execução (VALORANT, Riot Client, League of Legends, CS2, Dota 2, Fortnite, Steam e o serviço `vgc`). Um cliente que fica em segundo plano, como o Riot Client, também impede.
+4. Ociosidade de pelo menos X, contada a partir do mais recente entre: último input do usuário, retomada do PC (ou início do monitor), fim da última rotina e fim do último agente trabalhando.
+5. Se há rotina futura, a tarefa que acorda o PC foi reagendada com sucesso imediatamente antes.
+
+X é de **5 minutos** quando o PC acordou pelo despertador do app e não houve input desde então. Nos demais casos é de **30 minutos**.
+
+Se o PC acordou pelo app, ou depois de uma rotina ou agente sem input posterior, o monitor o mantém acordado até hibernar. Depois de uma retomada a contagem recomeça.
+
+### Como o agente trabalhando é detectado
+
+O monitor executa `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`, somente leitura, a cada minuto e antes de hibernar:
+
+1. `status --json`: com `app.running: false` o Orca está fechado e conta como zero agentes.
+2. `agent list --state working --json`: qualquer item é um agente trabalhando. `blocked`, `waiting` e `done` não contam, porque esperam uma pessoa ou já terminaram.
+
+CLI ausente, erro, JSON inesperado, lista truncada ou mais de 8 segundos de espera: o monitor não hiberna, mantém o PC acordado e registra no log. Se o Orca não está instalado (sem a pasta e sem processo `Orca`), conta como zero agentes. A consulta só enxerga o computador local.
 
 ## Requisitos
 

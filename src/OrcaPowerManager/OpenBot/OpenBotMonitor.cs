@@ -42,7 +42,8 @@ internal sealed class OpenBotMonitor
 
     public Task Run(CancellationToken cancellationToken) =>
         Run(cancellationToken, () => new MonitorStopSignal(), () => new PowerRequest(),
-            () => DateTimeOffset.UtcNow, (delay, token) => Task.Delay(delay, token), WakeTasks.Apply);
+            () => DateTimeOffset.UtcNow, (delay, token) => Task.Delay(delay, token), WakeTasks.Apply,
+            IdleHooks.Create());
 
     internal async Task Run(
         CancellationToken cancellationToken,
@@ -50,7 +51,8 @@ internal sealed class OpenBotMonitor
         Func<PowerRequest> createPowerRequest,
         Func<DateTimeOffset> utcNow,
         Func<TimeSpan, CancellationToken, Task> delay,
-        Action<DateTimeOffset[]> applyWakes)
+        Action<DateTimeOffset[]> applyWakes,
+        IdleHooks? idleHooks = null) // null: nunca hiberna
     {
         using var stopSignal = createStopSignal();
         using var power = createPowerRequest();
@@ -61,6 +63,7 @@ internal sealed class OpenBotMonitor
         var previousPoll = utcNow();
         var resumedUntil = DateTimeOffset.MinValue;
         plan.ExtendGrace(previousPoll + WakePlan.Grace);
+        var hibernation = idleHooks is null ? null : new IdleHibernation(idleHooks, previousPoll);
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -86,6 +89,7 @@ internal sealed class OpenBotMonitor
                 power.Renew();
                 resumedUntil = now + WakePlan.Grace;
                 plan.ExtendGrace(resumedUntil);
+                hibernation?.Resumed(previousPoll, now);
             }
             previousPoll = now;
 
@@ -100,6 +104,17 @@ internal sealed class OpenBotMonitor
                 wakeHealth.Check(wakes, now, applyWakes);
             }
             hold |= wakeHealth.Error != null;
+            if (hibernation != null)
+            {
+                bool routineActive = state.Active || state.Error != null || childReason != null;
+                bool routinePending = plan.NeedsPower(state, now) || now < resumedUntil;
+                power.Set(hold);
+                hold |= await hibernation.Step(now, routineActive, routinePending, state.DueTimes,
+                    () => Task.FromResult(ConfirmHibernation(now, wakeHealth, applyWakes)),
+                    () => Hibernate(idleHooks!, hibernation, power, utcNow),
+                    cancellationToken).ConfigureAwait(false);
+                hibernation.Wakes = wakes;
+            }
             power.Set(hold);
 
             string message = Describe(state, hold, childReason);
@@ -109,6 +124,8 @@ internal sealed class OpenBotMonitor
                 message += $"; agendador: {wakeHealth.Error}";
             if (now < resumedUntil)
                 message += "; carencia de retomada";
+            if (hibernation?.Note != null)
+                message += $"; {hibernation.Note}";
             if (message != previousMessage)
             {
                 writeLog(message);
@@ -116,6 +133,40 @@ internal sealed class OpenBotMonitor
             }
             await delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    // Rele a agenda e reagenda os despertadores antes de hibernar; sem rotina futura, a falha nao bloqueia.
+    private bool ConfirmHibernation(DateTimeOffset now, WakeHealth wakeHealth, Action<DateTimeOffset[]> applyWakes)
+    {
+        var state = reader.Read();
+        if (state.Active || state.Error != null || ChildReason(now) != null || plan.NeedsPower(state, now) ||
+            IdleHibernation.RoutineSoon(state.DueTimes, now))
+            return false;
+        var wakes = plan.FutureWakes(state, now);
+        wakeHealth.Check(wakes, now, applyWakes);
+        if (wakeHealth.Error == null || wakes.Length == 0)
+            return true;
+        writeLog($"Hibernacao adiada: falha ao agendar o despertar ({wakeHealth.Error}).");
+        return false;
+    }
+
+    private bool Hibernate(IdleHooks hooks, IdleHibernation hibernation, PowerRequest power,
+        Func<DateTimeOffset> utcNow)
+    {
+        writeLog("Ocioso: hibernando.");
+        bool succeeded = false;
+        try
+        {
+            succeeded = hooks.Hibernate();
+        }
+        catch (Exception error)
+        {
+            writeLog($"Hibernar: {Program.SafeError(error)}");
+        }
+        hibernation.Restart(utcNow());
+        power.Renew();
+        writeLog(succeeded ? "Retorno da chamada de hibernacao." : "Falha ao hibernar.");
+        return succeeded;
     }
 
     private string? ChildReason(DateTimeOffset now)

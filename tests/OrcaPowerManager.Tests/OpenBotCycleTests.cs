@@ -407,7 +407,7 @@ public sealed class OpenBotCycleTests
         }
     }
 
-    private sealed class SyntheticDatabase : IDisposable
+    internal sealed class SyntheticDatabase : IDisposable
     {
         public string Path { get; }
         private readonly Sqlite _database;
