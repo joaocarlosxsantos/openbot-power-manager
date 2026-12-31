@@ -150,7 +150,7 @@ public sealed class IdleHibernationTests
         });
 
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[0], "10:30:00", "10:31:00");
+        AssertBetween(sim.Hibernations[0], "10:15:00", "10:16:00");
         AssertBetween(sim.Hibernations[1], "11:06:30", "11:08:00");
         Assert.True(heldAfterGrace);
         Assert.True(sim.HeldAtHibernate[1]); // despertar por timer: request mantido ate a chamada
@@ -178,7 +178,7 @@ public sealed class IdleHibernationTests
         sim.Routine("10:30:00");
         bool held = false;
 
-        await sim.RunUntil("11:40:00", s =>
+        await sim.RunUntil("11:25:00", s =>
         {
             if (s.Now == At("10:30:00")) { s.Running(true); s.Routine("23:00:00"); }
             if (s.Now == At("10:35:00")) s.Running(false);
@@ -188,17 +188,17 @@ public sealed class IdleHibernationTests
 
         Assert.True(held);
         Assert.DoesNotContain(false, sim.HeldAtQuery); // sem intervalo sem request durante a consulta
-        AssertBetween(Assert.Single(sim.Hibernations), "11:29:00", "11:32:00");
+        AssertBetween(Assert.Single(sim.Hibernations), "11:14:00", "11:17:00");
     }
 
     [Fact]
-    public async Task InputDuringRoutine_AfterTimerWake_RequiresThirtyMinutes()
+    public async Task InputDuringRoutine_AfterTimerWake_RequiresFifteenMinutes()
     {
         using var sim = new Sim();
         sim.Routine("11:00:00");
         bool woke = false;
 
-        await sim.RunUntil("11:40:00", s =>
+        await sim.RunUntil("11:25:00", s =>
         {
             if (!woke && s.Hibernations.Count == 1) { woke = true; s.Now = At("10:55:10"); }
             if (s.Now == At("11:00:10")) { s.Running(true); s.Routine("23:00:00"); s.LastInput = s.Now; }
@@ -206,7 +206,7 @@ public sealed class IdleHibernationTests
         });
 
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "11:30:00", "11:32:00");
+        AssertBetween(sim.Hibernations[1], "11:16:30", "11:18:30");
     }
 
     [Fact]
@@ -224,25 +224,25 @@ public sealed class IdleHibernationTests
     public async Task RoutineWithinFifteenMinutes_DelaysHibernation()
     {
         using var sim = new Sim();
-        sim.Routine("10:40:00");
+        sim.Routine("10:25:00");
 
-        await sim.RunUntil("10:40:00");
+        await sim.RunUntil("10:25:00");
 
         Assert.Empty(sim.Hibernations);
     }
 
     [Fact]
-    public async Task ResumeWithOldInput_WaitsThirtyMinutesFromResume()
+    public async Task ResumeWithOldInput_WaitsFifteenMinutesFromResume()
     {
         using var sim = new Sim();
         bool jumped = false;
 
-        await sim.RunUntil("13:40:00", s =>
+        await sim.RunUntil("13:25:00", s =>
         {
             if (!jumped) { jumped = true; s.Now = At("13:00:00"); }
         });
 
-        AssertBetween(Assert.Single(sim.Hibernations), "13:30:00", "13:31:00");
+        AssertBetween(Assert.Single(sim.Hibernations), "13:15:00", "13:16:00");
     }
 
     [Theory]
@@ -252,10 +252,10 @@ public sealed class IdleHibernationTests
     {
         using var sim = new Sim { HibernateResult = result };
 
-        await sim.RunUntil("11:20:00");
+        await sim.RunUntil("10:40:00");
 
         Assert.Equal(2, sim.Hibernations.Count);
-        Assert.True(sim.Hibernations[1] - sim.Hibernations[0] >= TimeSpan.FromMinutes(30));
+        Assert.True(sim.Hibernations[1] - sim.Hibernations[0] >= TimeSpan.FromMinutes(15));
     }
 
     [Fact]
@@ -268,7 +268,7 @@ public sealed class IdleHibernationTests
 
         Assert.Empty(sim.Hibernations);
         // Uma tentativa por minuto, nao uma por ciclo (30 s na simulacao).
-        Assert.InRange(sim.Log.FindAll(line => line.StartsWith("Hibernacao adiada")).Count, 1, 95);
+        Assert.InRange(sim.Log.FindAll(line => line.StartsWith("Hibernacao adiada")).Count, 1, 110);
     }
 
     [Fact]
@@ -276,7 +276,7 @@ public sealed class IdleHibernationTests
     {
         using var sim = new Sim { FailWakes = true };
 
-        await sim.RunUntil("10:40:00");
+        await sim.RunUntil("10:25:00");
 
         Assert.Single(sim.Hibernations);
     }
@@ -364,14 +364,14 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
-    public async Task RealInputAfterResumeStabilization_ClearsTimerWakeAndRequiresThirtyMinutes()
+    public async Task RealInputAfterResumeStabilization_ClearsTimerWakeAndRequiresFifteenMinutes()
     {
         using var sim = new Sim { Tick = TimeSpan.FromSeconds(10) };
         sim.Routine("11:00:00"); // wake = 10:55:00
         bool woke = false;
         bool heldAfterRealInput = true;
 
-        await sim.RunUntil("11:30:00", s =>
+        await sim.RunUntil("11:15:00", s =>
         {
             if (!woke && s.Hibernations.Count == 1)
             {
@@ -385,7 +385,7 @@ public sealed class IdleHibernationTests
 
         Assert.False(heldAfterRealInput);
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "11:25:50", "11:26:30");
+        AssertBetween(sim.Hibernations[1], "11:10:50", "11:11:30");
     }
 
     [Fact]
@@ -408,7 +408,7 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
-    public async Task OpenBotRecoveryTrigger_Disabled_ClearsRecoveryAndRequiresThirtyMinutes()
+    public async Task OpenBotRecoveryTrigger_Disabled_ClearsRecoveryAndRequiresFifteenMinutes()
     {
         using var sim = new Sim
         {
@@ -416,14 +416,14 @@ public sealed class IdleHibernationTests
         };
         bool woke = false;
 
-        await sim.RunUntil("11:30:00", s =>
+        await sim.RunUntil("11:15:00", s =>
         {
             if (s.Now == At("10:10:00")) s.Recovery = null;
             if (!woke && s.Hibernations.Count == 1) { woke = true; s.Now = At("10:54:45"); }
         });
 
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "11:24:30", "11:25:30");
+        AssertBetween(sim.Hibernations[1], "11:09:30", "11:10:30");
     }
 
     [Fact]
@@ -464,7 +464,7 @@ public sealed class IdleHibernationTests
         // Na confirmacao logo antes da primeira hibernacao, uma nova rotina surge no banco.
         sim.OnQueryOrca = s =>
         {
-            if (!injected && s.Now >= At("10:30:00"))
+            if (!injected && s.Now >= At("10:15:00"))
             {
                 injected = true;
                 s.Routine("12:00:00"); // wake = 11:55:00
@@ -482,7 +482,7 @@ public sealed class IdleHibernationTests
         });
 
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "12:00:00", "12:01:00"); // 5 min (timer wake reconhecido), nao 30 min
+        AssertBetween(sim.Hibernations[1], "12:00:00", "12:01:00"); // 5 min (timer wake reconhecido), nao 15 min
     }
 
     [Fact]
@@ -532,17 +532,17 @@ public sealed class IdleHibernationTests
         bool heldAfterFailure = true;
         bool heldLater = true;
 
-        await sim.RunUntil("10:45:00", s =>
+        await sim.RunUntil("10:30:00", s =>
         {
             if (s.Now == At("10:05:00")) s.Running(true);
             if (s.Now == At("10:06:00")) s.Running(false);
-            if (s.Now == At("10:35:00")) handlesBeforeFailure = s.PowerHandleCount;
+            if (s.Now == At("10:20:00")) handlesBeforeFailure = s.PowerHandleCount;
             if (s.Hibernations.Count == 1 && handlesAfterFailure == 0)
             {
                 handlesAfterFailure = s.PowerHandleCount;
                 heldAfterFailure = s.Held;
             }
-            if (s.Now == At("10:40:00")) heldLater = s.Held;
+            if (s.Now == At("10:25:00")) heldLater = s.Held;
         });
 
         Assert.Single(sim.Hibernations);
@@ -557,7 +557,7 @@ public sealed class IdleHibernationTests
     {
         using var sim = new Sim { FailRenew = true };
 
-        await sim.RunUntil("10:40:00");
+        await sim.RunUntil("10:25:00");
 
         Assert.Single(sim.Hibernations);
         Assert.Contains(sim.Log, line => line.Contains("Renovar protecao de energia: Win32 5"));
@@ -571,7 +571,7 @@ public sealed class IdleHibernationTests
         int checksAtHibernateStep = 0;
         int checksBeforeStep = 0;
 
-        await sim.RunUntil("10:40:00", s =>
+        await sim.RunUntil("10:25:00", s =>
         {
             var stepTime = s.Now - s.Tick;
             int checksThisStep = s.ProtectedChecks - checksBeforeStep;
@@ -583,10 +583,10 @@ public sealed class IdleHibernationTests
             checksBeforeStep = s.ProtectedChecks;
 
             if (s.Now == At("10:05:30")) s.Running(true);
-            if (s.Now == At("10:06:30")) s.Running(false); // ultimo tick ativo: 10:06:00 -> hiberna em 10:36:00 (polled == true)
+            if (s.Now == At("10:06:30")) s.Running(false); // ultimo tick ativo: 10:06:00 -> hiberna em 10:21:00 (polled == true)
         });
 
-        Assert.Equal(At("10:36:00"), Assert.Single(sim.Hibernations));
+        Assert.Equal(At("10:21:00"), Assert.Single(sim.Hibernations));
         Assert.Equal(1, maxChecksInPolledStep);
         Assert.Equal(1, checksAtHibernateStep);
     }
@@ -602,8 +602,8 @@ public sealed class IdleHibernationTests
         bool ranRecheck = false;
         sim.OnQueryOrca = s =>
         {
-            // Poll regular ocorre em 10:30:00; em 10:30:30 polled == false e idle atinge 30 min -> releitura pre-hibernacao.
-            if (s.Now == At("10:30:30"))
+            // Poll regular ocorre em 10:15:00; em 10:15:30 polled == false e idle atinge 15 min -> releitura pre-hibernacao.
+            if (s.Now == At("10:15:30"))
             {
                 ranRecheck = true;
                 switch (cause)
@@ -616,7 +616,7 @@ public sealed class IdleHibernationTests
             }
         };
 
-        await sim.RunUntil("10:31:00", s =>
+        await sim.RunUntil("10:16:00", s =>
         {
             if (s.Now == At("10:00:30")) s.LastInput = At("10:00:30");
         });
@@ -648,8 +648,8 @@ public sealed class IdleHibernationTests
     }
 
     [Theory]
-    [InlineData("10:35:00", "11:04:00", "11:05:30")] // video/reuniao > 30 min
-    [InlineData("10:25:00", "10:54:00", "10:55:30")] // video/reuniao < 30 min
+    [InlineData("10:20:00", "10:34:00", "10:35:30")] // video/reuniao > 15 min
+    [InlineData("10:10:00", "10:24:00", "10:25:30")] // video/reuniao < 15 min
     public async Task DisplayRequiredEnds_IdleCountsFromEndOfDisplayRequest(
         string displayEndsAt, string expectedMin, string expectedMax)
     {
@@ -659,7 +659,7 @@ public sealed class IdleHibernationTests
             Display = DisplayState.Required
         };
 
-        await sim.RunUntil("11:10:00", s =>
+        await sim.RunUntil("10:38:00", s =>
         {
             if (s.Now == At(displayEndsAt)) s.Display = DisplayState.Inactive;
         });
@@ -724,9 +724,9 @@ public sealed class IdleHibernationTests
             Now = DateTimeOffset.Parse("2030-01-01T10:00:00.500Z").ToUniversalTime(),
             Tick = TimeSpan.FromSeconds(30)
         };
-        sim.Routine("10:45:00.800"); // em 10:30:00.500 (quando idle atinge 30 min), due = now + 15m + 300ms
+        sim.Routine("10:30:00.800"); // em 10:15:00.500 (quando idle atinge 15 min), due = now + 15m + 300ms
 
-        await sim.RunUntil("10:31:30");
+        await sim.RunUntil("10:16:30");
 
         Assert.Empty(sim.Hibernations);
     }
