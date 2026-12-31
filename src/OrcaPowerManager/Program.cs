@@ -18,6 +18,7 @@ public static class Program
         ConfigureConsole();
         string mode = NormalizeMode(args);
         string database = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OpenBot", "openbot.db");
+        string? logDirectory = null;
         int lead = mode == "--plan" ? 3 : 5;
         if (mode is not ("--dry-run" or "--monitor" or "--wake" or "--plan" or "--wake-check"))
             return Usage();
@@ -36,6 +37,9 @@ public static class Program
                 case "--db" when mode == "--dry-run":
                     database = args[i + 1];
                     break;
+                case "--log-dir" when mode == "--dry-run" && !string.IsNullOrWhiteSpace(args[i + 1]):
+                    logDirectory = args[i + 1];
+                    break;
                 default:
                     return Usage();
             }
@@ -51,6 +55,9 @@ public static class Program
 
             if (mode is "--plan" or "--wake-check")
                 return await RunLegacyOrcaCycle(mode, TimeSpan.FromMinutes(lead));
+
+            if (mode == "--dry-run" && logDirectory != null)
+                OpenBotMonitor.LogDirectory = logDirectory;
 
             string gracePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "OrcaPowerManager", "openbot-wake-grace.txt");
@@ -132,7 +139,7 @@ public static class Program
 
     private static int Usage()
     {
-        Console.Error.WriteLine("Uso: OrcaPowerManager [--dry-run [--db caminho] | --monitor [--lead-minutes 1..60] | --wake | plan [--lead-minutes 1..60] | --plan [--lead-minutes 1..60] | --wake-check]");
+        Console.Error.WriteLine("Uso: OrcaPowerManager [--dry-run [--db caminho] [--log-dir caminho] | --monitor [--lead-minutes 1..60] | --wake | plan [--lead-minutes 1..60] | --plan [--lead-minutes 1..60] | --wake-check]");
         return 2;
     }
 }

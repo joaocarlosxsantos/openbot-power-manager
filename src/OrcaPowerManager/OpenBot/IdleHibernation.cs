@@ -68,7 +68,7 @@ internal sealed record IdleHooks(
 internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
 {
     private static readonly TimeSpan TimerWakeIdle = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan UserIdle = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan UserIdle = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan RoutineWindow = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan EarlyWakeMargin = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan TimerWakeTolerance = TimeSpan.FromMinutes(3);

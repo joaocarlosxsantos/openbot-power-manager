@@ -496,9 +496,10 @@ public sealed class OpenBotCycleTests
         {
             string escapedExe = exe.Replace("\"", "\"\"");
             string escapedDb = database.Path.Replace("\"", "\"\"");
+            string escapedLogDir = TestLogIsolation.LogDir.Replace("\"", "\"\"");
             File.WriteAllText(scriptPath,
                 $"Dim sh: Set sh = CreateObject(\"WScript.Shell\")\r\n" +
-                $"WScript.Quit sh.Run(\"\"\"{escapedExe}\"\" --dry-run --db \"\"{escapedDb}\"\"\", 0, True)\r\n");
+                $"WScript.Quit sh.Run(\"\"\"{escapedExe}\"\" --dry-run --db \"\"{escapedDb}\"\" --log-dir \"\"{escapedLogDir}\"\"\", 0, True)\r\n");
 
             using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
             {
