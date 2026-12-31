@@ -517,6 +517,101 @@ public sealed class OpenBotCycleTests
         }
     }
 
+    [Fact]
+    public void ChildActivity_StopsTrackingOrphanAfterLeavingOpenBotTree()
+    {
+        var t0 = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+        var tree = new System.Collections.Generic.Dictionary<uint, (uint Parent, string Name)>
+        {
+            [100] = (1, "OpenBot.exe"),
+            [200] = (100, "shell.exe"),
+            [300] = (200, "orphan.exe")
+        };
+        var counters = new System.Collections.Generic.Dictionary<uint, ChildActivity.Counters>
+        {
+            [100] = new(100, 1, 0, 0, 0),
+            [200] = new(200, 1, 0, 0, 0),
+            [300] = new(300, 1, 0, 0, 0)
+        };
+        var activity = new ChildActivity(() => tree, _ => 1, pid => counters.TryGetValue(pid, out var c) ? c : null, ownPid: 999);
+
+        Assert.True(activity.HasWork(t0));
+
+        // Intermediate parent exits; orphan remains alive and active, outside OpenBot's tree.
+        tree.Remove(200);
+        counters.Remove(200);
+        counters[300] = new(300, 999, 100, 100, 0);
+
+        Assert.False(activity.HasWork(t0.AddSeconds(10)));
+    }
+
+    [Fact]
+    public void ChildActivity_IgnoresReusedParentPidWhenChildPredatesParent()
+    {
+        var t0 = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+        var tree = new System.Collections.Generic.Dictionary<uint, (uint Parent, string Name)>
+        {
+            [100] = (1, "OpenBot.exe"),
+            [200] = (100, "unrelated.exe"),
+            [300] = (200, "unrelated-child.exe")
+        };
+        var counters = new System.Collections.Generic.Dictionary<uint, ChildActivity.Counters>
+        {
+            [100] = new(200, 1, 0, 0, 0),
+            [200] = new(100, 50, 10, 10, 0), // created before OpenBot.exe (PID 100 was reused)
+            [300] = new(150, 50, 10, 10, 0)
+        };
+        var activity = new ChildActivity(() => tree, _ => 1, pid => counters.TryGetValue(pid, out var c) ? c : null, ownPid: 999);
+
+        Assert.False(activity.HasWork(t0));
+    }
+
+    [Fact]
+    public void ChildActivity_FailsConservativelyWhenLiveChildTimesCannotBeRead()
+    {
+        var t0 = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+        var tree = new System.Collections.Generic.Dictionary<uint, (uint Parent, string Name)>
+        {
+            [100] = (1, "OpenBot.exe"),
+            [200] = (100, "locked.exe")
+        };
+        var counters = new System.Collections.Generic.Dictionary<uint, ChildActivity.Counters>
+        {
+            [100] = new(100, 1, 0, 0, 0)
+        };
+        var activity = new ChildActivity(() => tree, _ => 1, pid => counters.TryGetValue(pid, out var c) ? c : null, ownPid: 999);
+
+        var error = Assert.Throws<System.ComponentModel.Win32Exception>(() => activity.HasWork(t0));
+        Assert.Equal(5, error.NativeErrorCode);
+    }
+
+    [Fact]
+    public void ChildActivity_PreservesOwnExclusionOpenBotSkipAndTwoMinuteLease()
+    {
+        var t0 = DateTimeOffset.Parse("2030-01-01T10:00:00Z");
+        var tree = new System.Collections.Generic.Dictionary<uint, (uint Parent, string Name)>
+        {
+            [100] = (1, "OpenBot.exe"),
+            [200] = (100, "worker.exe"),
+            [999] = (100, "OrcaPowerManager.exe"),
+            [1000] = (999, "probe-child.exe")
+        };
+        var counters = new System.Collections.Generic.Dictionary<uint, ChildActivity.Counters>
+        {
+            [100] = new(100, 1, 0, 0, 0),
+            [200] = new(200, 10, 0, 0, 0),
+            [999] = new(250, 10, 0, 0, 0),
+            [1000] = new(260, 10, 0, 0, 0)
+        };
+        var activity = new ChildActivity(() => tree, _ => 1, pid => counters.TryGetValue(pid, out var c) ? c : null, ownPid: 999);
+
+        Assert.True(activity.HasWork(t0));
+        counters[100] = new(100, 999, 999, 999, 0); // OpenBot.exe activity is ignored
+        counters[1000] = new(260, 999, 999, 999, 0); // Own descendant is ignored
+        Assert.True(activity.HasWork(t0.AddSeconds(119)));
+        Assert.False(activity.HasWork(t0.AddMinutes(2)));
+    }
+
     internal sealed class SyntheticDatabase : IDisposable
     {
         public string Path { get; }
