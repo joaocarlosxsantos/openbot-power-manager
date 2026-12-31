@@ -11,39 +11,84 @@ namespace OrcaPowerManager.OpenBot;
 internal sealed class ChildActivity
 {
     private readonly Dictionary<uint, Sample> _previous = new();
+    private readonly Func<Dictionary<uint, (uint Parent, string Name)>> _readTree;
+    private readonly Func<uint, uint> _sessionOf;
+    private readonly Func<uint, Counters?> _readCounters;
+    private readonly uint _ownPid;
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(2);
+
+    public ChildActivity()
+        : this(ReadTree, SessionOf, ReadCounters, (uint)Environment.ProcessId)
+    {
+    }
+
+    internal ChildActivity(
+        Func<Dictionary<uint, (uint Parent, string Name)>> readTree,
+        Func<uint, uint> sessionOf,
+        Func<uint, Counters?> readCounters,
+        uint ownPid)
+    {
+        _readTree = readTree;
+        _sessionOf = sessionOf;
+        _readCounters = readCounters;
+        _ownPid = ownPid;
+    }
 
     public bool HasWork(DateTimeOffset now)
     {
-        var processes = ReadTree();
-        var ownSession = SessionOf((uint)Environment.ProcessId);
-        var pending = new Queue<uint>(processes.Where(row =>
-                (row.Value.Name.Equals("OpenBot.exe", StringComparison.OrdinalIgnoreCase) ||
-                 _previous.ContainsKey(row.Key)) && SessionOf(row.Key) == ownSession)
-            .Select(row => row.Key));
+        var processes = _readTree();
+        var ownSession = _sessionOf(_ownPid);
+        var pending = new Queue<(uint Pid, Counters? Counters)>(processes.Where(row =>
+                row.Value.Name.Equals("OpenBot.exe", StringComparison.OrdinalIgnoreCase) &&
+                _sessionOf(row.Key) == ownSession)
+            .Select(row => (row.Key, (Counters?)null)));
         var children = processes.ToLookup(row => row.Value.Parent, row => row.Key);
         var visited = new HashSet<uint>();
         var current = new Dictionary<uint, Sample>();
-        while (pending.TryDequeue(out uint pid))
+        while (pending.TryDequeue(out var item))
         {
+            uint pid = item.Pid;
             // Dry-run may be launched by OpenBot itself. Exclude this probe and its descendants.
-            if (pid == Environment.ProcessId || !visited.Add(pid))
+            if (pid == _ownPid || !visited.Add(pid))
                 continue;
 
-            foreach (uint child in children[pid])
-                pending.Enqueue(child);
-
-            if (processes[pid].Name.Equals("OpenBot.exe", StringComparison.OrdinalIgnoreCase))
+            bool isOpenBot = processes[pid].Name.Equals("OpenBot.exe", StringComparison.OrdinalIgnoreCase);
+            var directChildren = children[pid];
+            if (isOpenBot && !directChildren.Any())
                 continue; // Electron itself generates I/O continuously even when idle.
 
-            var counters = ReadCounters(pid);
+            var counters = item.Counters ?? _readCounters(pid);
             if (counters is null)
             {
-                // A child may exit between the snapshot and sampling. A live unreadable child is uncertain.
-                if (ReadTree().ContainsKey(pid))
+                // A process may exit between the snapshot and sampling. A live unreadable process is uncertain.
+                if (_readTree().ContainsKey(pid))
                     throw new Win32Exception(5);
                 continue;
             }
+
+            foreach (uint child in directChildren)
+            {
+                if (child == _ownPid || visited.Contains(child))
+                    continue;
+
+                var childCounters = _readCounters(child);
+                if (childCounters is null)
+                {
+                    // A child may exit between the snapshot and sampling. A live unreadable child is uncertain.
+                    if (_readTree().ContainsKey(child))
+                        throw new Win32Exception(5);
+                    continue;
+                }
+
+                // Ignore parent-child link if child predates parent (reused PID).
+                if (childCounters.Created < counters.Created)
+                    continue;
+
+                pending.Enqueue((child, childCounters));
+            }
+
+            if (isOpenBot)
+                continue; // Electron itself generates I/O continuously even when idle.
 
             _previous.TryGetValue(pid, out var previous);
             var lastActive = previous is null || previous.Counters != counters ? now : previous.LastActive;
@@ -95,7 +140,7 @@ internal sealed class ChildActivity
         return new Counters(created, kernel + user, io.ReadBytes, io.WriteBytes, io.OtherBytes);
     }
 
-    private sealed record Counters(long Created, long Cpu, ulong Read, ulong Written, ulong Other);
+    internal sealed record Counters(long Created, long Cpu, ulong Read, ulong Written, ulong Other);
     private sealed record Sample(Counters Counters, DateTimeOffset LastActive);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
