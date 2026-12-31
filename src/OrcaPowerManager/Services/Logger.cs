@@ -5,23 +5,11 @@ namespace OrcaPowerManager.Services;
 
 public static class Logger
 {
-    private static readonly string LogDir = Path.Combine(
+    internal static string LogPath { get; set; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        @".orca\logs");
-    private static readonly string LogPath = Path.Combine(LogDir, "power-manager.log");
+        @".orca\logs",
+        "power-manager.log");
     private static readonly object LockObj = new();
-
-    static Logger()
-    {
-        try
-        {
-            if (!Directory.Exists(LogDir))
-            {
-                Directory.CreateDirectory(LogDir);
-            }
-        }
-        catch { }
-    }
 
     public static void Log(string message)
     {
@@ -37,7 +25,14 @@ public static class Logger
         {
             lock (LockObj)
             {
-                File.AppendAllText(LogPath, timestamped + Environment.NewLine);
+                string path = LogPath;
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                File.AppendAllText(path, timestamped + Environment.NewLine);
             }
         }
         catch { }

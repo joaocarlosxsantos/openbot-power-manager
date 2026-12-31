@@ -14,7 +14,7 @@ internal sealed class OpenBotMonitor
     private readonly Func<bool>? syntheticChildWork;
     private readonly Action<string> writeLog;
     private readonly ChildActivity _children = new();
-    private static readonly string LogDirectory =
+    internal static string LogDirectory { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OrcaPowerManager");
 
     public OpenBotMonitor(OpenBotReader reader, WakePlan plan, Func<bool>? syntheticChildWork = null,
