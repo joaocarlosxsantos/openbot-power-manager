@@ -33,8 +33,8 @@ public sealed class IdleHibernationTests
         public bool ThrowOnHibernate;
         public bool FailRenew;
         public bool FailWakes;
-        public RecoverySchedule? Recovery;
         public OrcaActivity Orca = OrcaActivity.Idle;
+        public DateTimeOffset? OrcaLastActivity;
         public Action<Sim>? OnQueryOrca;
         public int ProtectedChecks;
         public int PowerHandleCount;
@@ -77,7 +77,7 @@ public sealed class IdleHibernationTests
                 {
                     OnQueryOrca?.Invoke(this);
                     if (Orca == OrcaActivity.Working) HeldAtQuery.Add(Held);
-                    return Task.FromResult((Orca, Orca == OrcaActivity.Unknown ? "Teste" : null));
+                    return Task.FromResult((Orca, Orca == OrcaActivity.Unknown ? "Teste" : null, OrcaLastActivity));
                 },
                 () => UserPresent ? TimeSpan.Zero : Now - LastInput,
                 () =>
@@ -122,8 +122,7 @@ public sealed class IdleHibernationTests
                 {
                     if (FailWakes) throw new InvalidOperationException();
                 },
-                hooks,
-                () => Recovery));
+                hooks));
         }
 
         public void Dispose() => _database.Dispose();
@@ -133,27 +132,29 @@ public sealed class IdleHibernationTests
         Assert.InRange(value, At(from), At(to));
 
     [Fact]
-    public async Task HibernatedPc_WakesByTimer_RunsRoutine_HibernatesAgain()
+    public async Task HibernatedPc_WakesByTimer_RunsRoutine_HibernatesAfterFifteenMinutes()
     {
         using var sim = new Sim();
         sim.Routine("11:00:00");
         bool woke = false;
         bool heldAfterGrace = false;
+        bool hibernatedAtFiveMinutes = false;
 
-        await sim.RunUntil("11:12:00", s =>
+        await sim.RunUntil("11:22:00", s =>
         {
             if (!woke && s.Hibernations.Count == 1) { woke = true; s.Now = At("10:55:10"); }
             if (s.Now == At("11:00:10")) { s.Running(true); s.Routine("23:00:00"); }
             if (s.Now == At("11:02:10")) s.Running(false);
-            // Grace terminou (11:04) e X ainda nao: o request continua para o Windows nao suspender.
-            if (s.Now == At("11:06:10")) heldAfterGrace = s.Held;
+            if (s.Now == At("11:07:10")) hibernatedAtFiveMinutes = s.Hibernations.Count > 1;
+            if (s.Now == At("11:10:10")) heldAfterGrace = s.Held;
         });
 
+        Assert.False(hibernatedAtFiveMinutes);
         Assert.Equal(2, sim.Hibernations.Count);
         AssertBetween(sim.Hibernations[0], "10:15:00", "10:16:00");
-        AssertBetween(sim.Hibernations[1], "11:06:30", "11:08:00");
+        AssertBetween(sim.Hibernations[1], "11:16:30", "11:18:00");
         Assert.True(heldAfterGrace);
-        Assert.True(sim.HeldAtHibernate[1]); // despertar por timer: request mantido ate a chamada
+        Assert.True(sim.HeldAtHibernate[1]);
     }
 
     [Fact]
@@ -232,17 +233,21 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
-    public async Task ResumeWithOldInput_WaitsFifteenMinutesFromResume()
+    public async Task ResumeWithOldInput_HoldsPowerAndWaitsFifteenMinutesFromResume()
     {
         using var sim = new Sim();
         bool jumped = false;
+        bool heldAtTenMinutes = false;
 
         await sim.RunUntil("13:25:00", s =>
         {
             if (!jumped) { jumped = true; s.Now = At("13:00:00"); }
+            if (s.Now == At("13:10:00")) heldAtTenMinutes = s.Held;
         });
 
+        Assert.True(heldAtTenMinutes);
         AssertBetween(Assert.Single(sim.Hibernations), "13:15:00", "13:16:00");
+        Assert.True(sim.HeldAtHibernate[0]);
     }
 
     [Theory]
@@ -316,36 +321,42 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
-    public async Task EarlyTimerWake_WithinOneMinute_StillHibernatesAfterFiveMinutes()
+    public async Task TimerWakeWithoutActivity_DoesNotHibernateAtFiveMinutes_HibernatesAtFifteen()
     {
         using var sim = new Sim();
         sim.Routine("11:00:00"); // wake = 10:55:00
         bool woke = false;
-        bool heldAfterWakeGrace = false;
+        bool hibernatedAtFive = false;
+        bool heldAtTen = false;
 
-        await sim.RunUntil("11:12:00", s =>
+        await sim.RunUntil("11:15:00", s =>
         {
-            if (!woke && s.Hibernations.Count == 1) { woke = true; s.Now = At("10:54:40"); } // 20 s antes do wake
-            if (s.Now == At("11:00:10")) { s.Running(true); s.Routine("23:00:00"); }
-            if (s.Now == At("11:02:10")) s.Running(false);
-            if (s.Now == At("11:06:10")) heldAfterWakeGrace = s.Held;
+            if (!woke && s.Hibernations.Count == 1)
+            {
+                woke = true;
+                s.Now = At("10:55:10");
+                s.ClearRoutines();
+            }
+            if (s.Now == At("11:00:40")) hibernatedAtFive = s.Hibernations.Count > 1;
+            if (s.Now == At("11:05:10")) heldAtTen = s.Held;
         });
 
+        Assert.False(hibernatedAtFive);
+        Assert.True(heldAtTen);
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "11:06:30", "11:08:00");
-        Assert.True(heldAfterWakeGrace);
+        AssertBetween(sim.Hibernations[1], "11:10:00", "11:11:00");
         Assert.True(sim.HeldAtHibernate[1]);
     }
 
     [Fact]
-    public async Task SpuriousInputDuringResumeStabilization_DoesNotCancelTimerWakeOrArmed()
+    public async Task SpuriousInputDuringResumeStabilization_DoesNotDisarm()
     {
         using var sim = new Sim { Tick = TimeSpan.FromSeconds(10) };
         sim.Routine("11:00:00"); // wake = 10:55:00
         bool woke = false;
-        bool heldAt4m30s = false;
+        bool heldAtTenMinutes = false;
 
-        await sim.RunUntil("11:05:00", s =>
+        await sim.RunUntil("11:15:00", s =>
         {
             if (!woke && s.Hibernations.Count == 1)
             {
@@ -355,16 +366,16 @@ public sealed class IdleHibernationTests
                 s.ClearRoutines();
             }
             if (s.Now == At("10:55:35")) s.LastInput = At("10:55:35"); // evento espurio dentro da carencia de 30 s
-            if (s.Now == At("10:59:45")) heldAt4m30s = s.Held; // apos 4 min de WakePlan.Grace, _armed ainda segura
+            if (s.Now == At("11:05:15")) heldAtTenMinutes = s.Held; // _armed ainda segura
         });
 
-        Assert.True(heldAt4m30s);
+        Assert.True(heldAtTenMinutes);
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "11:00:10", "11:00:45");
+        AssertBetween(sim.Hibernations[1], "11:10:10", "11:10:45");
     }
 
     [Fact]
-    public async Task RealInputAfterResumeStabilization_ClearsTimerWakeAndRequiresFifteenMinutes()
+    public async Task RealInputAfterResumeStabilization_DisarmsAndRequiresFifteenMinutes()
     {
         using var sim = new Sim { Tick = TimeSpan.FromSeconds(10) };
         sim.Routine("11:00:00"); // wake = 10:55:00
@@ -389,10 +400,9 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
-    public async Task OrcaWorking_AfterTimerWake_ClearsTimerWakeAndRequiresFifteenMinutes()
+    public async Task OrcaWorking_AfterResume_RequiresFifteenMinutesFromEnd()
     {
         using var sim = new Sim();
-        sim.Routine("11:00:00"); // wake = 10:55:00
         bool woke = false;
         bool heldAfterFiveMinutes = false;
 
@@ -402,7 +412,6 @@ public sealed class IdleHibernationTests
             {
                 woke = true;
                 s.Now = At("10:55:10");
-                s.ClearRoutines();
             }
             if (s.Now == At("10:55:40")) s.Orca = OrcaActivity.Working;
             if (s.Now == At("10:58:40")) s.Orca = OrcaActivity.Idle; // ultimo Working visto em 10:58:10
@@ -415,155 +424,97 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
-    public async Task OrcaUnknown_AfterTimerWake_ThenIdle_StillHibernatesAfterFiveMinutes()
+    public async Task RemoteShortTurn_NewUpdatedAt_ResetsFifteenMinutesAndHoldsPower()
+    {
+        using var sim = new Sim { OrcaLastActivity = At("09:00:00") }; // antigo: nao interfere
+        bool heldAfterRemoteTurn = false;
+
+        await sim.RunUntil("10:30:00", s =>
+        {
+            if (s.Now == At("10:02:00")) s.LastInput = At("10:02:00"); // desarma
+            if (s.Now == At("10:08:30")) s.OrcaLastActivity = At("10:08:15"); // turno curto done entre polls
+            if (s.Now == At("10:15:00")) heldAfterRemoteTurn = s.Held;
+        });
+
+        Assert.True(heldAfterRemoteTurn);
+        AssertBetween(Assert.Single(sim.Hibernations), "10:23:00", "10:24:00");
+    }
+
+    [Fact]
+    public async Task RemoteActivity_FutureUpdatedAt_IsClampedToNow()
+    {
+        using var sim = new Sim { OrcaLastActivity = At("12:00:00") }; // no futuro (skew de relogio)
+
+        await sim.RunUntil("10:25:00", s =>
+        {
+            if (s.Now == At("10:01:00")) s.OrcaLastActivity = At("10:00:00");
+        });
+
+        AssertBetween(Assert.Single(sim.Hibernations), "10:15:00", "10:16:00");
+    }
+
+    [Fact]
+    public async Task RemoteActivity_OldUpdatedAt_DoesNotResetOrArm()
+    {
+        using var sim = new Sim { OrcaLastActivity = At("09:00:00") };
+        bool heldAfterInput = true;
+
+        await sim.RunUntil("10:25:00", s =>
+        {
+            if (s.Now == At("10:01:00")) s.LastInput = At("10:01:00");
+            if (s.Now == At("10:05:00")) heldAfterInput = s.Held;
+        });
+
+        Assert.False(heldAfterInput);
+        AssertBetween(Assert.Single(sim.Hibernations), "10:16:00", "10:17:00");
+    }
+
+    [Fact]
+    public async Task OrcaUnknown_AfterResume_ThenIdle_HibernatesAfterFifteenMinutes()
     {
         using var sim = new Sim();
-        sim.Routine("11:00:00"); // wake = 10:55:00
         bool woke = false;
 
-        await sim.RunUntil("11:10:00", s =>
+        await sim.RunUntil("11:18:00", s =>
         {
             if (!woke && s.Hibernations.Count == 1)
             {
                 woke = true;
                 s.Now = At("10:55:10");
-                s.ClearRoutines();
             }
             if (s.Now == At("10:55:40")) s.Orca = OrcaActivity.Unknown;
             if (s.Now == At("10:57:40")) s.Orca = OrcaActivity.Idle; // ultimo Unknown visto em 10:57:10
         });
 
         Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "11:02:00", "11:03:30");
+        AssertBetween(sim.Hibernations[1], "11:12:00", "11:13:30");
     }
 
     [Fact]
-    public async Task OpenBotRecoveryTrigger_TimerWake_HibernatesAfterFiveMinutes()
-    {
-        using var sim = new Sim
-        {
-            Recovery = new RecoverySchedule(At("10:55:00"), TimeSpan.FromHours(24), At("10:55:00").AddDays(3650))
-        };
-        bool woke = false;
-
-        await sim.RunUntil("11:10:00", s =>
-        {
-            if (!woke && s.Hibernations.Count == 1) { woke = true; s.Now = At("10:54:45"); } // 15 s antes do OpenBotRecovery
-        });
-
-        Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "10:59:40", "11:00:30");
-        Assert.True(sim.HeldAtHibernate[1]);
-    }
-
-    [Fact]
-    public async Task OpenBotRecoveryTrigger_Disabled_ClearsRecoveryAndRequiresFifteenMinutes()
-    {
-        using var sim = new Sim
-        {
-            Recovery = new RecoverySchedule(At("10:55:00"), TimeSpan.FromHours(24), At("10:55:00").AddDays(3650))
-        };
-        bool woke = false;
-
-        await sim.RunUntil("11:15:00", s =>
-        {
-            if (s.Now == At("10:10:00")) s.Recovery = null;
-            if (!woke && s.Hibernations.Count == 1) { woke = true; s.Now = At("10:54:45"); }
-        });
-
-        Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "11:09:30", "11:10:30");
-    }
-
-    [Fact]
-    public async Task OpenBotRecoveryTrigger_TransientWakeError_PreservesPreviousRecovery()
-    {
-        using var sim = new Sim
-        {
-            Recovery = new RecoverySchedule(At("10:55:00"), TimeSpan.FromHours(24), At("10:55:00").AddDays(3650))
-        };
-        bool woke = false;
-
-        await sim.RunUntil("11:05:00", s =>
-        {
-            if (s.Now == At("10:10:00"))
-            {
-                s.FailWakes = true;
-                s.Recovery = null;
-            }
-            if (!woke && s.Hibernations.Count == 1)
-            {
-                woke = true;
-                s.FailWakes = false;
-                s.Now = At("10:54:45");
-            }
-        });
-
-        Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "10:59:40", "11:00:30");
-    }
-
-    [Fact]
-    public async Task ConfirmHibernation_UpdatesWakes_ForRoutineAddedBeforeConfirmation()
+    public async Task ConfirmHibernation_StillRunsWithTransientDatabaseError_DoesNotBlockPermanently()
     {
         using var sim = new Sim();
-        bool injected = false;
-        bool woke = false;
-
-        // Na confirmacao logo antes da primeira hibernacao, uma nova rotina surge no banco.
-        sim.OnQueryOrca = s =>
-        {
-            if (!injected && s.Now >= At("10:15:00"))
-            {
-                injected = true;
-                s.Routine("12:00:00"); // wake = 11:55:00
-            }
-        };
-
-        await sim.RunUntil("12:10:00", s =>
-        {
-            if (!woke && s.Hibernations.Count == 1)
-            {
-                woke = true;
-                s.Now = At("11:55:10");
-                s.ClearRoutines();
-            }
-        });
-
-        Assert.Equal(2, sim.Hibernations.Count);
-        AssertBetween(sim.Hibernations[1], "12:00:00", "12:01:00"); // 5 min (timer wake reconhecido), nao 15 min
-    }
-
-    [Fact]
-    public async Task TransientDatabaseError_DoesNotOverwritePreviousWakes()
-    {
-        using var sim = new Sim();
-        sim.Routine("11:00:00"); // wake = 10:55:00
-        bool woke = false;
+        sim.Routine("11:00:00");
         bool brokeDb = false;
 
-        // Forca um erro de leitura SQLite logo antes de saltar para a retomada.
-        await sim.RunUntil("11:05:00", s =>
+        await sim.RunUntil("10:25:00", s =>
         {
             if (!brokeDb && s.Now == At("10:05:00"))
             {
                 brokeDb = true;
                 s.Running(false);
-                // Estado desconhecido na tabela provoca state.Error != null sem apagar o arquivo.
                 using var db = new Sqlite(s.DatabasePath, readOnly: false);
                 db.Execute("INSERT INTO projection_deliveries VALUES('erro-transitorio')");
             }
-            else if (brokeDb && !woke && s.Now == At("10:06:00"))
+            else if (brokeDb && s.Now == At("10:06:00"))
             {
                 using var db = new Sqlite(s.DatabasePath, readOnly: false);
                 db.Execute("DELETE FROM projection_deliveries");
-                woke = true;
-                s.Now = At("10:55:10");
                 s.ClearRoutines();
             }
         });
 
-        AssertBetween(Assert.Single(sim.Hibernations), "11:00:00", "11:01:00");
+        AssertBetween(Assert.Single(sim.Hibernations), "10:20:00", "10:21:30");
     }
 
     [Theory]
@@ -821,7 +772,9 @@ public sealed class IdleHibernationTests
     private const string Running = """{"ok":true,"result":{"app":{"running":true},"runtime":{"reachable":true}}}""";
 
     [Theory]
-    [InlineData(Running, """{"ok":true,"result":{"agents":[{}],"truncated":false}}""", "Working")]
+    [InlineData(Running, """{"ok":true,"result":{"agents":[{"state":"working","updatedAt":1700000000000}],"truncated":false}}""", "Working")]
+    [InlineData(Running, """{"ok":true,"result":{"agents":[{"state":"done","updatedAt":1700000000000}],"truncated":false}}""", "Idle")]
+    [InlineData(Running, """{"ok":true,"result":{"agents":[{"state":"working","updatedAt":1700000000000}],"truncated":true}}""", "Working")]
     [InlineData(Running, """{"ok":true,"result":{"agents":[],"truncated":false}}""", "Idle")]
     [InlineData(Running, """{"ok":true,"result":{"agents":[],"truncated":true}}""", "Unknown")]
     [InlineData(Running, """{"ok":false}""", "Unknown")]
@@ -832,7 +785,7 @@ public sealed class IdleHibernationTests
     [InlineData("""{"ok":true,"result":{"app":{"running":false,"restarting":null},"runtime":{"reachable":false}}}""", "", "Idle")]
     [InlineData("""{"ok":true,"result":{"app":{"running":false,"restarting":true}}}""", "", "Unknown")]
     [InlineData("""{"ok":true,"result":{"app":{"running":false,"restarting":true},"runtime":{"reachable":true}}}""", """{"ok":true,"result":{"agents":[],"truncated":false}}""", "Unknown")]
-    [InlineData("""{"ok":true,"result":{"app":{"running":false},"runtime":{"reachable":true}}}""", """{"ok":true,"result":{"agents":[{}],"truncated":false}}""", "Working")]
+    [InlineData("""{"ok":true,"result":{"app":{"running":false},"runtime":{"reachable":true}}}""", """{"ok":true,"result":{"agents":[{"state":"working"}],"truncated":false}}""", "Working")]
     [InlineData("""{"ok":true,"result":{"app":{"running":false},"runtime":{"reachable":true}}}""", """{"ok":true,"result":{"agents":[],"truncated":false}}""", "Idle")]
     [InlineData("""{"ok":true,"result":{"app":{"running":false},"runtime":{"reachable":true}}}""", """{"ok":true,"result":{"agents":[],"truncated":true}}""", "Unknown")]
     [InlineData("""{"ok":true,"result":{"app":{"running":true},"runtime":{"reachable":false}}}""", "", "Unknown")]
@@ -846,12 +799,56 @@ public sealed class IdleHibernationTests
             return Task.FromResult((0, args[0] == "status" ? status : agents));
         }, () => true);
 
-        var (activity, _) = await probe.QueryAsync(CancellationToken.None);
+        var (activity, _, _) = await probe.QueryAsync(CancellationToken.None);
 
         Assert.Equal(expected, activity.ToString());
         Assert.Equal(["status", "--environment", "local", "--json"], calls[0]);
         if (calls.Count > 1)
-            Assert.Equal(["agent", "list", "--environment", "local", "--state", "working", "--json"], calls[1]);
+            Assert.Equal(["agent", "list", "--environment", "local", "--json"], calls[1]);
+    }
+
+    [Fact]
+    public async Task OrcaProbe_ExtractsMaxValidUpdatedAt_AndIgnoresInvalidValues()
+    {
+        const string response = """
+            {"ok":true,"result":{"agents":[
+              {"state":"done","updatedAt":1700000000000,"title":"segredo","lastAssistantMessage":"nao logar"},
+              {"state":"done","updatedAt":1700000060000},
+              {"state":"waiting","updatedAt":null},
+              {"state":"blocked","updatedAt":-5},
+              {"state":"done","updatedAt":999999999999999999},
+              {"state":"done","updatedAt":"invalido"}
+            ],"truncated":false}}
+            """;
+        var probe = new OrcaProbe((args, _) =>
+            Task.FromResult((0, args[0] == "status" ? Running : response)), () => true);
+
+        var (activity, detail, lastActivity) = await probe.QueryAsync(CancellationToken.None);
+
+        Assert.Equal(OrcaActivity.Idle, activity);
+        Assert.Null(detail);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000060000), lastActivity);
+    }
+
+    [Fact]
+    public async Task OrcaProbe_TruncatedIsNotPermanent_RecoversOnNextPoll()
+    {
+        int call = 0;
+        var probe = new OrcaProbe((args, _) =>
+        {
+            if (args[0] == "status") return Task.FromResult((0, Running));
+            call++;
+            return Task.FromResult((0, call == 1
+                ? """{"ok":true,"result":{"agents":[],"truncated":true}}"""
+                : """{"ok":true,"result":{"agents":[{"state":"done","updatedAt":1700000000000}],"truncated":false}}"""));
+        }, () => true);
+
+        var (first, _, _) = await probe.QueryAsync(CancellationToken.None);
+        var (second, _, lastActivity) = await probe.QueryAsync(CancellationToken.None);
+
+        Assert.Equal(OrcaActivity.Unknown, first);
+        Assert.Equal(OrcaActivity.Idle, second);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000000), lastActivity);
     }
 
     [Theory]
@@ -864,7 +861,7 @@ public sealed class IdleHibernationTests
             : (listExit, """{"ok":true,"result":{"agents":[],"truncated":false}}""")),
             () => true);
 
-        var (activity, detail) = await probe.QueryAsync(CancellationToken.None);
+        var (activity, detail, _) = await probe.QueryAsync(CancellationToken.None);
 
         Assert.Equal(OrcaActivity.Unknown, activity);
         Assert.Contains("CLI exit", detail);
@@ -878,7 +875,7 @@ public sealed class IdleHibernationTests
             (_, ct) => OrcaProbe.RunProcess(cmd, ["/c", "echo {\"ok\":true} & exit /b 3"], ct),
             () => true);
 
-        var (activity, detail) = await probe.QueryAsync(CancellationToken.None);
+        var (activity, detail, _) = await probe.QueryAsync(CancellationToken.None);
 
         Assert.Equal(OrcaActivity.Unknown, activity);
         Assert.Equal("CLI exit 3", detail);
@@ -902,7 +899,7 @@ public sealed class IdleHibernationTests
             }
         }, () => true, timeout: TimeSpan.FromMilliseconds(50));
 
-        var (activity, _) = await probe.QueryAsync(CancellationToken.None);
+        var (activity, _, _) = await probe.QueryAsync(CancellationToken.None);
 
         Assert.Equal(OrcaActivity.Unknown, activity);
         Assert.True(commandCanceled);
@@ -915,7 +912,7 @@ public sealed class IdleHibernationTests
     {
         var probe = new OrcaProbe((_, _) => throw new FileNotFoundException(), () => false, () => notInstalled);
 
-        var (activity, _) = await probe.QueryAsync(CancellationToken.None);
+        var (activity, _, _) = await probe.QueryAsync(CancellationToken.None);
 
         Assert.Equal(expected, activity.ToString());
     }

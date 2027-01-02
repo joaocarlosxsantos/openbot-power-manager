@@ -15,7 +15,7 @@ internal enum OrcaActivity { Idle, Working, Unknown }
 internal enum DisplayState { Inactive, Required, Unknown }
 
 internal sealed record IdleHooks(
-    Func<CancellationToken, Task<(OrcaActivity Activity, string? Detail)>> QueryOrca,
+    Func<CancellationToken, Task<(OrcaActivity Activity, string? Detail, DateTimeOffset? LastActivity)>> QueryOrca,
     Func<TimeSpan> InputIdle,
     Func<bool> ProtectedRunning,
     Func<(DisplayState State, string? Detail)> DisplayRequired,
@@ -67,37 +67,24 @@ internal sealed record IdleHooks(
 // Decide quando hibernar. Uma instancia por execucao do monitor.
 internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
 {
-    private static readonly TimeSpan TimerWakeIdle = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan UserIdle = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan IdleLimit = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan RoutineWindow = TimeSpan.FromMinutes(15);
-    private static readonly TimeSpan EarlyWakeMargin = TimeSpan.FromMinutes(1);
-    private static readonly TimeSpan TimerWakeTolerance = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan ResumeInputGrace = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan OrcaInterval = TimeSpan.FromMinutes(1);
 
     private DateTimeOffset _since = start; // retomada, fim de rotina ou fim de agente
     private DateTimeOffset _resumeGraceUntil = DateTimeOffset.MinValue;
-    private bool _timerWake;
-    private bool _armed; // houve atividade ou despertar sem input depois: segurar o PC ate hibernar
+    private bool _armed; // houve atividade ou retomada sem input depois: segurar o PC ate hibernar
     private DateTimeOffset _nextPoll = DateTimeOffset.MinValue;
     private DateTimeOffset _nextAttempt = DateTimeOffset.MinValue;
     private OrcaActivity _orca = OrcaActivity.Unknown;
     private string? _detail;
 
-    public DateTimeOffset[] Wakes { get; set; } = [];
-    public RecoverySchedule? Recovery { get; set; }
     public string? Note { get; private set; }
 
-    public void Resumed(DateTimeOffset previousPoll, DateTimeOffset now)
+    public void Resumed(DateTimeOffset now)
     {
-        _timerWake = false;
-        var latest = now + EarlyWakeMargin;
-        foreach (var wake in Wakes)
-            if (wake > previousPoll && wake <= latest && now - wake <= TimerWakeTolerance)
-                _timerWake = true;
-        if (!_timerWake && Recovery?.Matches(previousPoll, now, EarlyWakeMargin, TimerWakeTolerance) == true)
-            _timerWake = true;
-        _armed = _timerWake;
+        _armed = true;
         _since = now;
         _resumeGraceUntil = now + ResumeInputGrace;
         _nextPoll = DateTimeOffset.MinValue;
@@ -125,8 +112,6 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
 
         var lastInput = now - hooks.InputIdle();
         bool hasPostResumeInput = lastInput > _resumeGraceUntil;
-        if (hasPostResumeInput)
-            _timerWake = false;
         if (hasPostResumeInput && lastInput > _since)
             _armed = false;
 
@@ -144,7 +129,7 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
 
         var effectiveInput = hasPostResumeInput ? lastInput : DateTimeOffset.MinValue;
         var idle = now - (effectiveInput > _since ? effectiveInput : _since);
-        if (idle < (_timerWake ? TimerWakeIdle : UserIdle) || now < _nextAttempt)
+        if (idle < IdleLimit || now < _nextAttempt)
             return hold;
         if (_orca != OrcaActivity.Idle || routineActive || routinePending || RoutineSoon(dueTimes, now))
             return hold;
@@ -177,10 +162,7 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
             display.State != DisplayState.Inactive || !await confirm().ConfigureAwait(false))
         {
             if (newInput)
-            {
-                _timerWake = false;
                 _armed = false;
-            }
             if (display.State == DisplayState.Required)
                 _since = now;
             if (_orca == OrcaActivity.Unknown)
@@ -203,7 +185,6 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
 
         var (succeeded, renewed) = hibernate();
         Note = succeeded ? null : "falha ao hibernar";
-        _timerWake = false;
         _armed = false;
         _nextPoll = DateTimeOffset.MinValue;
         if (!succeeded)
@@ -219,21 +200,29 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
 
     private async Task PollOrca(DateTimeOffset now, CancellationToken token)
     {
+        DateTimeOffset? lastActivity = null;
         try
         {
-            (_orca, _detail) = await hooks.QueryOrca(token).ConfigureAwait(false);
+            (_orca, _detail, lastActivity) = await hooks.QueryOrca(token).ConfigureAwait(false);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
             (_orca, _detail) = (OrcaActivity.Unknown, Program.SafeError(error));
         }
-        if (_orca == OrcaActivity.Working)
-            _timerWake = false;
+        if (lastActivity is DateTimeOffset activity)
+        {
+            var clamped = activity > now ? now : activity;
+            if (clamped > _since)
+            {
+                _since = clamped;
+                _armed = true;
+            }
+        }
         _nextPoll = now + OrcaInterval;
     }
 }
 
-// Somente leitura: `status` e `agent list --state working`. Nunca registra titulos ou mensagens.
+// Somente leitura: `status` e `agent list`. Nunca registra titulos ou mensagens.
 internal sealed class OrcaProbe
 {
     private static readonly string InstallDirectory = Path.Combine(
@@ -261,12 +250,15 @@ internal sealed class OrcaProbe
         _timeout = timeout ?? DefaultTimeout;
     }
 
-    public async Task<(OrcaActivity Activity, string? Detail)> QueryAsync(CancellationToken token)
+    public async Task<(OrcaActivity Activity, string? Detail, DateTimeOffset? LastActivity)> QueryAsync(
+        CancellationToken token)
     {
         try
         {
             if (!_cliExists())
-                return _notInstalled() ? (OrcaActivity.Idle, null) : (OrcaActivity.Unknown, "CLI ausente");
+                return _notInstalled()
+                    ? (OrcaActivity.Idle, null, null)
+                    : (OrcaActivity.Unknown, "CLI ausente", null);
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(_timeout);
@@ -274,7 +266,7 @@ internal sealed class OrcaProbe
             var (statusExit, statusOutput) = await _run(["status", "--environment", "local", "--json"], timeout.Token)
                 .ConfigureAwait(false);
             if (statusExit != 0)
-                return (OrcaActivity.Unknown, $"CLI exit {statusExit}");
+                return (OrcaActivity.Unknown, $"CLI exit {statusExit}", null);
 
             using (var status = Parse(statusOutput))
             {
@@ -283,33 +275,59 @@ internal sealed class OrcaProbe
                 bool restarting = app.TryGetProperty("restarting", out var restartingProp) &&
                     restartingProp.ValueKind is not (JsonValueKind.False or JsonValueKind.Null);
                 if (restarting)
-                    return (OrcaActivity.Unknown, "Orca reiniciando");
+                    return (OrcaActivity.Unknown, "Orca reiniciando", null);
 
                 bool appRunning = app.GetProperty("running").GetBoolean();
                 bool runtimeReachable = result.GetProperty("runtime").GetProperty("reachable").GetBoolean();
                 if (!appRunning && !runtimeReachable)
-                    return (OrcaActivity.Idle, null);
+                    return (OrcaActivity.Idle, null, null);
                 if (!runtimeReachable)
-                    return (OrcaActivity.Unknown, "runtime inacessivel");
+                    return (OrcaActivity.Unknown, "runtime inacessivel", null);
             }
 
             var (listExit, listOutput) = await _run(
-                    ["agent", "list", "--environment", "local", "--state", "working", "--json"], timeout.Token)
+                    ["agent", "list", "--environment", "local", "--json"], timeout.Token)
                 .ConfigureAwait(false);
             if (listExit != 0)
-                return (OrcaActivity.Unknown, $"CLI exit {listExit}");
+                return (OrcaActivity.Unknown, $"CLI exit {listExit}", null);
 
             using var list = Parse(listOutput);
-            var agents = list.RootElement.GetProperty("result");
-            if (agents.GetProperty("agents").GetArrayLength() > 0)
-                return (OrcaActivity.Working, null);
-            return agents.GetProperty("truncated").GetBoolean()
-                ? (OrcaActivity.Unknown, "lista truncada")
-                : (OrcaActivity.Idle, null);
+            var agentsResult = list.RootElement.GetProperty("result");
+            bool working = false;
+            DateTimeOffset? lastActivity = null;
+            foreach (var agent in agentsResult.GetProperty("agents").EnumerateArray())
+            {
+                if (agent.TryGetProperty("state", out var stateProp) &&
+                    stateProp.ValueKind == JsonValueKind.String &&
+                    string.Equals(stateProp.GetString(), "working", StringComparison.OrdinalIgnoreCase))
+                {
+                    working = true;
+                }
+                if (agent.TryGetProperty("updatedAt", out var updatedProp) &&
+                    updatedProp.ValueKind == JsonValueKind.Number &&
+                    updatedProp.TryGetInt64(out var epochMs) &&
+                    epochMs > 0)
+                {
+                    try
+                    {
+                        var updatedAt = DateTimeOffset.FromUnixTimeMilliseconds(epochMs);
+                        if (lastActivity is null || updatedAt > lastActivity)
+                            lastActivity = updatedAt;
+                    }
+                    catch (ArgumentOutOfRangeException)
+                    {
+                    }
+                }
+            }
+            if (working)
+                return (OrcaActivity.Working, null, lastActivity);
+            return agentsResult.GetProperty("truncated").GetBoolean()
+                ? (OrcaActivity.Unknown, "lista truncada", lastActivity)
+                : (OrcaActivity.Idle, null, lastActivity);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
-            return (OrcaActivity.Unknown, Program.SafeError(error));
+            return (OrcaActivity.Unknown, Program.SafeError(error), null);
         }
     }
 

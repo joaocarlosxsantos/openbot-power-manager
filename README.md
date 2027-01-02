@@ -18,12 +18,10 @@ Só quando **todas** as condições são verdadeiras:
 1. Nenhuma rotina do OpenBot em execução e nenhuma prevista nos próximos 15 minutos.
 2. Nenhum agente do Orca trabalhando. Sessão aberta e parada não conta.
 3. Nenhum jogo protegido em execução (VALORANT, a partida do League of Legends, CS2, Dota 2 e Fortnite) e nenhum outro processo mantendo a tela ligada (`ES_DISPLAY_REQUIRED`, como vídeos ou chamadas). Launchers e serviços em segundo plano (Riot Client, cliente do League, Steam, `vgc`) não impedem. Se a consulta do estado de tela falhar, o monitor não hiberna e registra o erro no log.
-4. Ociosidade de pelo menos X, contada a partir do mais recente entre: último input de mouse/teclado do usuário, retomada do PC (ou início do monitor), fim da última rotina e fim do último agente trabalhando.
+4. Ociosidade de pelo menos **15 minutos**, contada a partir do mais recente entre: último input de mouse/teclado do usuário, retomada do PC (ou início do monitor), fim da última rotina e última atividade de agente do Orca (`state: working` ou maior `updatedAt`, limitado ao instante atual).
 5. Se há rotina futura, a tarefa que acorda o PC foi reagendada com sucesso imediatamente antes.
 
-X é de **5 minutos** quando o PC acordou pelo despertador do app (incluindo o gatilho diário `OpenBotRecovery`) e não houve input após a carência de estabilização de 30 segundos nem agente do Orca trabalhando desde então. Nos demais casos é de **15 minutos**.
-
-Se o PC acordou pelo app, ou depois de uma rotina ou agente sem input posterior, o monitor o mantém acordado até hibernar. Depois de uma retomada a contagem recomeça.
+O limite é sempre de **15 minutos** após a última atividade, em qualquer tipo de despertar (timer, `OpenBotRecovery`, Alexa ou retomada manual). Em toda retomada, ou depois de uma rotina ou agente sem input posterior, o monitor mantém o PC acordado até completar os 15 minutos e hibernar. Input local após a carência de estabilização de 30 segundos desarma essa trava.
 
 > **Limitação conhecida:** entradas de **gamepad/controle** não são contabilizadas pelo `GetLastInputInfo` do Windows. Jogos fora da lista fixa acima jogados apenas com controle (sem mouse/teclado e sem requisitar a tela ligada via `ES_DISPLAY_REQUIRED`) não são detectados como atividade do usuário.
 
@@ -32,7 +30,7 @@ Se o PC acordou pelo app, ou depois de uma rotina ou agente sem input posterior,
 O monitor executa `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`, somente leitura, a cada minuto e antes de hibernar:
 
 1. `status --environment local --json`: o Orca só conta como fechado (zero agentes) quando `app.running: false`, não está reiniciando (`restarting` ausente, `false` ou `null`) e `runtime.reachable: false`. Se o runtime headless estiver alcançável (`runtime.reachable: true`), a consulta prossegue para os agentes.
-2. `agent list --environment local --state working --json`: qualquer item é um agente trabalhando. `blocked`, `waiting` e `done` não contam, porque esperam uma pessoa ou já terminaram.
+2. `agent list --environment local --json`: qualquer item com `state: working` é um agente trabalhando. `blocked`, `waiting` e `done` não contam como trabalho em andamento, mas o maior `updatedAt` (epoch ms, limitado a "agora") reinicia a contagem de 15 minutos para capturar turnos remotos curtos entre consultas. Títulos e mensagens dos agentes nunca são registrados.
 
 CLI ausente, código de saída diferente de zero, erro, JSON inesperado, lista truncada ou mais de 4 segundos de espera: o monitor não hiberna, mantém o PC acordado e registra no log. Se o Orca não está instalado (sem a pasta e sem processo `Orca`), conta como zero agentes. A consulta só enxerga o computador local.
 
