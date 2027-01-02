@@ -626,6 +626,33 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
+    public async Task PreHibernationRecheck_RemoteUpdatedAt_AbortsAndHoldsForFifteenMinutes()
+    {
+        using var sim = new Sim { Tick = TimeSpan.FromSeconds(30) };
+        bool ranRecheck = false;
+        bool heldAfterRecheck = false;
+        sim.OnQueryOrca = s =>
+        {
+            // Poll regular em 10:15:00; em 10:15:30 polled == false e idle == 15 min -> releitura pre-hibernacao.
+            if (s.Now == At("10:15:30"))
+            {
+                ranRecheck = true;
+                s.OrcaLastActivity = At("10:15:20"); // turno remoto curto ja em estado done
+            }
+        };
+
+        await sim.RunUntil("10:31:00", s =>
+        {
+            if (s.Now == At("10:00:30")) s.LastInput = At("10:00:30");
+            if (s.Now == At("10:20:00")) heldAfterRecheck = s.Held;
+        });
+
+        Assert.True(ranRecheck);
+        Assert.True(heldAfterRecheck);
+        AssertBetween(Assert.Single(sim.Hibernations), "10:30:00", "10:31:00");
+    }
+
+    [Fact]
     public async Task DisplayRequiredByOtherProcess_WhenArmed_ReleasesPowerAndBlocksHibernation()
     {
         using var sim = new Sim();
@@ -830,25 +857,34 @@ public sealed class IdleHibernationTests
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000060000), lastActivity);
     }
 
-    [Fact]
-    public async Task OrcaProbe_TruncatedIsNotPermanent_RecoversOnNextPoll()
+    [Theory]
+    [InlineData("""{"ok":true,"result":{"agents":[],"truncated":false}}""", "Idle")]
+    [InlineData("""{"ok":true,"result":{"agents":[{"state":"working","updatedAt":1700000090000}],"truncated":false}}""", "Working")]
+    [InlineData("""{"ok":true,"result":{"agents":[],"truncated":true}}""", "Unknown")]
+    public async Task OrcaProbe_TruncatedFullList_FallsBackToStateWorkingAndKeepsMaxUpdatedAt(
+        string workingResponse, string expected)
     {
-        int call = 0;
+        var calls = new List<string[]>();
         var probe = new OrcaProbe((args, _) =>
         {
+            calls.Add(args);
             if (args[0] == "status") return Task.FromResult((0, Running));
-            call++;
-            return Task.FromResult((0, call == 1
-                ? """{"ok":true,"result":{"agents":[],"truncated":true}}"""
-                : """{"ok":true,"result":{"agents":[{"state":"done","updatedAt":1700000000000}],"truncated":false}}"""));
+            bool isWorkingQuery = Array.IndexOf(args, "--state") >= 0;
+            return Task.FromResult((0, isWorkingQuery
+                ? workingResponse
+                : """{"ok":true,"result":{"agents":[{"state":"done","updatedAt":1700000000000}],"truncated":true}}"""));
         }, () => true);
 
-        var (first, _, _) = await probe.QueryAsync(CancellationToken.None);
-        var (second, _, lastActivity) = await probe.QueryAsync(CancellationToken.None);
+        var (activity, _, lastActivity) = await probe.QueryAsync(CancellationToken.None);
 
-        Assert.Equal(OrcaActivity.Unknown, first);
-        Assert.Equal(OrcaActivity.Idle, second);
-        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000000), lastActivity);
+        Assert.Equal(expected, activity.ToString());
+        Assert.Equal(3, calls.Count);
+        Assert.Equal(["agent", "list", "--environment", "local", "--json"], calls[1]);
+        Assert.Equal(["agent", "list", "--environment", "local", "--state", "working", "--json"], calls[2]);
+        var expectedMax = expected == "Working"
+            ? DateTimeOffset.FromUnixTimeMilliseconds(1700000090000)
+            : DateTimeOffset.FromUnixTimeMilliseconds(1700000000000);
+        Assert.Equal(expectedMax, lastActivity);
     }
 
     [Theory]

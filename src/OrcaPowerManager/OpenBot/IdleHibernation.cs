@@ -156,6 +156,8 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
             protectedRunning = hooks.ProtectedRunning();
             display = hooks.DisplayRequired();
         }
+        if (now - _since < IdleLimit)
+            return (_armed && !protectedRunning.Value && display.State != DisplayState.Required) || _orca != OrcaActivity.Idle;
         var recheckIdle = hooks.InputIdle();
         bool newInput = now - recheckIdle > _resumeGraceUntil && recheckIdle < idle;
         if (_orca != OrcaActivity.Idle || newInput || protectedRunning.Value ||
@@ -293,42 +295,64 @@ internal sealed class OrcaProbe
 
             using var list = Parse(listOutput);
             var agentsResult = list.RootElement.GetProperty("result");
-            bool working = false;
-            DateTimeOffset? lastActivity = null;
-            foreach (var agent in agentsResult.GetProperty("agents").EnumerateArray())
-            {
-                if (agent.TryGetProperty("state", out var stateProp) &&
-                    stateProp.ValueKind == JsonValueKind.String &&
-                    string.Equals(stateProp.GetString(), "working", StringComparison.OrdinalIgnoreCase))
-                {
-                    working = true;
-                }
-                if (agent.TryGetProperty("updatedAt", out var updatedProp) &&
-                    updatedProp.ValueKind == JsonValueKind.Number &&
-                    updatedProp.TryGetInt64(out var epochMs) &&
-                    epochMs > 0)
-                {
-                    try
-                    {
-                        var updatedAt = DateTimeOffset.FromUnixTimeMilliseconds(epochMs);
-                        if (lastActivity is null || updatedAt > lastActivity)
-                            lastActivity = updatedAt;
-                    }
-                    catch (ArgumentOutOfRangeException)
-                    {
-                    }
-                }
-            }
+            var (working, lastActivity) = ScanAgents(agentsResult, null);
             if (working)
                 return (OrcaActivity.Working, null, lastActivity);
-            return agentsResult.GetProperty("truncated").GetBoolean()
-                ? (OrcaActivity.Unknown, "lista truncada", lastActivity)
-                : (OrcaActivity.Idle, null, lastActivity);
+            if (!agentsResult.GetProperty("truncated").GetBoolean())
+                return (OrcaActivity.Idle, null, lastActivity);
+
+            // Lista completa truncada: confirma se ha agente trabalhando sem prender em Unknown permanente.
+            var (workingExit, workingOutput) = await _run(
+                    ["agent", "list", "--environment", "local", "--state", "working", "--json"], timeout.Token)
+                .ConfigureAwait(false);
+            if (workingExit != 0)
+                return (OrcaActivity.Unknown, $"CLI exit {workingExit}", lastActivity);
+
+            using var workingList = Parse(workingOutput);
+            var workingResult = workingList.RootElement.GetProperty("result");
+            var (hasWorking, combinedLastActivity) = ScanAgents(workingResult, lastActivity);
+            if (hasWorking || workingResult.GetProperty("agents").GetArrayLength() > 0)
+                return (OrcaActivity.Working, null, combinedLastActivity);
+            return workingResult.GetProperty("truncated").GetBoolean()
+                ? (OrcaActivity.Unknown, "lista truncada", combinedLastActivity)
+                : (OrcaActivity.Idle, null, combinedLastActivity);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
             return (OrcaActivity.Unknown, Program.SafeError(error), null);
         }
+    }
+
+    private static (bool Working, DateTimeOffset? LastActivity) ScanAgents(
+        JsonElement agentsResult, DateTimeOffset? currentMax)
+    {
+        bool working = false;
+        DateTimeOffset? lastActivity = currentMax;
+        foreach (var agent in agentsResult.GetProperty("agents").EnumerateArray())
+        {
+            if (agent.TryGetProperty("state", out var stateProp) &&
+                stateProp.ValueKind == JsonValueKind.String &&
+                string.Equals(stateProp.GetString(), "working", StringComparison.OrdinalIgnoreCase))
+            {
+                working = true;
+            }
+            if (agent.TryGetProperty("updatedAt", out var updatedProp) &&
+                updatedProp.ValueKind == JsonValueKind.Number &&
+                updatedProp.TryGetInt64(out var epochMs) &&
+                epochMs > 0)
+            {
+                try
+                {
+                    var updatedAt = DateTimeOffset.FromUnixTimeMilliseconds(epochMs);
+                    if (lastActivity is null || updatedAt > lastActivity)
+                        lastActivity = updatedAt;
+                }
+                catch (ArgumentOutOfRangeException)
+                {
+                }
+            }
+        }
+        return (working, lastActivity);
     }
 
     private static JsonDocument Parse(string json)
