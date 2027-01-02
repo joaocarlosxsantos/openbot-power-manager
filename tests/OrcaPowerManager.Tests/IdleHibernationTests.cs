@@ -389,6 +389,55 @@ public sealed class IdleHibernationTests
     }
 
     [Fact]
+    public async Task OrcaWorking_AfterTimerWake_ClearsTimerWakeAndRequiresFifteenMinutes()
+    {
+        using var sim = new Sim();
+        sim.Routine("11:00:00"); // wake = 10:55:00
+        bool woke = false;
+        bool heldAfterFiveMinutes = false;
+
+        await sim.RunUntil("11:16:00", s =>
+        {
+            if (!woke && s.Hibernations.Count == 1)
+            {
+                woke = true;
+                s.Now = At("10:55:10");
+                s.ClearRoutines();
+            }
+            if (s.Now == At("10:55:40")) s.Orca = OrcaActivity.Working;
+            if (s.Now == At("10:58:40")) s.Orca = OrcaActivity.Idle; // ultimo Working visto em 10:58:10
+            if (s.Now == At("11:04:10")) heldAfterFiveMinutes = s.Held; // _armed permanece ligado
+        });
+
+        Assert.True(heldAfterFiveMinutes);
+        Assert.Equal(2, sim.Hibernations.Count);
+        AssertBetween(sim.Hibernations[1], "11:13:00", "11:14:00");
+    }
+
+    [Fact]
+    public async Task OrcaUnknown_AfterTimerWake_ThenIdle_StillHibernatesAfterFiveMinutes()
+    {
+        using var sim = new Sim();
+        sim.Routine("11:00:00"); // wake = 10:55:00
+        bool woke = false;
+
+        await sim.RunUntil("11:10:00", s =>
+        {
+            if (!woke && s.Hibernations.Count == 1)
+            {
+                woke = true;
+                s.Now = At("10:55:10");
+                s.ClearRoutines();
+            }
+            if (s.Now == At("10:55:40")) s.Orca = OrcaActivity.Unknown;
+            if (s.Now == At("10:57:40")) s.Orca = OrcaActivity.Idle; // ultimo Unknown visto em 10:57:10
+        });
+
+        Assert.Equal(2, sim.Hibernations.Count);
+        AssertBetween(sim.Hibernations[1], "11:02:00", "11:03:30");
+    }
+
+    [Fact]
     public async Task OpenBotRecoveryTrigger_TimerWake_HibernatesAfterFiveMinutes()
     {
         using var sim = new Sim

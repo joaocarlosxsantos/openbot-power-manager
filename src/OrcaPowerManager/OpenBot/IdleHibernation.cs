@@ -227,6 +227,8 @@ internal sealed class IdleHibernation(IdleHooks hooks, DateTimeOffset start)
         {
             (_orca, _detail) = (OrcaActivity.Unknown, Program.SafeError(error));
         }
+        if (_orca == OrcaActivity.Working)
+            _timerWake = false;
         _nextPoll = now + OrcaInterval;
     }
 }

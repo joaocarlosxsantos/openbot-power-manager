@@ -21,7 +21,7 @@ Só quando **todas** as condições são verdadeiras:
 4. Ociosidade de pelo menos X, contada a partir do mais recente entre: último input de mouse/teclado do usuário, retomada do PC (ou início do monitor), fim da última rotina e fim do último agente trabalhando.
 5. Se há rotina futura, a tarefa que acorda o PC foi reagendada com sucesso imediatamente antes.
 
-X é de **5 minutos** quando o PC acordou pelo despertador do app (incluindo o gatilho diário `OpenBotRecovery`) e não houve input após a carência de estabilização de 30 segundos. Nos demais casos é de **15 minutos**.
+X é de **5 minutos** quando o PC acordou pelo despertador do app (incluindo o gatilho diário `OpenBotRecovery`) e não houve input após a carência de estabilização de 30 segundos nem agente do Orca trabalhando desde então. Nos demais casos é de **15 minutos**.
 
 Se o PC acordou pelo app, ou depois de uma rotina ou agente sem input posterior, o monitor o mantém acordado até hibernar. Depois de uma retomada a contagem recomeça.
 
